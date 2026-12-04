@@ -42,7 +42,7 @@ public class MatchRecordTests
     {
         GameController game = OnlineMatch.Create(Seed);
         var record = new MatchRecord(Seed);
-        var placementRandom = new Random(1);
+        var placementRandom = new SeededRandomSource(1);
 
         // Player1 은 배치 명령, Player2 는 배치 시간 초과로 서버가 무작위 배치
         PlaceUnitsRequest player1 = OnlineMatch.RandomPlacement(game, Team.Player1, placementRandom);

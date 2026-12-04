@@ -12,7 +12,7 @@ namespace MiniChess.Server.Matches;
 /// 연결의 팀은 방이 정하며, 각 연결에는 자기 팀 시점으로 거른 스냅샷/이벤트만 보낸다(상대 덫, 포격 조준 칸, 배치 단계의 상대 배치 등은 빠진다).
 ///   - 끊김: 남은 쪽 승리로 바로 끝낸다(재접속 없음). 배치 단계에 끊기면 승자 없이 끝낸다.
 ///   - 턴 시간 초과(MatchOptions.TurnTime): 서버가 그 팀의 턴을 끝낸다.
-///   - 배치 시간 초과(MatchOptions.SetupTime): 서버가 아직 배치하지 않은 팀을 무작위로 배치한다(경기 시드 기반, OnlineMatch.RandomPlacement).
+///   - 배치 시간 초과(MatchOptions.SetupTime): 서버가 아직 배치하지 않은 팀을 무작위로 배치한다(OnlineMatch.RandomPlacement, 결과는 재현 기록에 배치 명령으로 남는다).
 ///   - 코어 예외: 상태가 처리 도중에 멈췄을 수 있으므로 경기를 무효 처리하고(승자 없음) 양쪽에 알린다.
 ///     로그에 재현 기록(MatchRecord: 시드와 상태를 바꾼 명령 순서)을 남겨 MatchRecord.Replay 로 같은 오류를 다시 일으킬 수 있다.
 /// 경기가 끝나면 두 연결을 닫는다. 보내기는 큐에 넣기만 하므로 잠금을 쥔 채 네트워크를 기다리지 않는다.
@@ -36,8 +36,11 @@ public sealed class MatchRoom
     private readonly MatchOptions _options;
     private readonly ILogger _logger;
 
-    /// <summary>배치 시간 초과 때 무작위 배치에 쓰는 난수(경기 시드에서 만든다. 경기 안의 난수와는 따로).</summary>
-    private readonly Random _placementRandom;
+    /// <summary>
+    /// 배치 시간 초과 때 무작위 배치에 쓰는 난수. 경기 시드와 따로 만든다(경기 시드에서 만들면 배치 결과로 시드를 좁혀 이후 토큰과 점령 보상을 짐작할 수 있다).
+    /// 배치 결과는 재현 기록에 남으므로 재현에는 이 난수가 필요 없다.
+    /// </summary>
+    private readonly IRandomSource _placementRandom;
 
     /// <summary>시드와 경기 상태를 바꾼 일의 순서. 서버 오류로 무효 처리할 때 로그에 남긴다.</summary>
     private readonly MatchRecord _record;
@@ -62,7 +65,7 @@ public sealed class MatchRoom
         // 시드와 명령 순서만 있으면 경기를 그대로 재현할 수 있다. 시드는 클라이언트에 보내지 않는다(무작위 결과를 미리 알 수 있다).
         long seed = GameRandom.NewSeed();
         _game = options.CreateGame(seed);
-        _placementRandom = new Random(unchecked((int)seed));
+        _placementRandom = new SeededRandomSource(GameRandom.NewSeed());
         _record = new MatchRecord(seed);
         _logger.LogInformation("Match {Match} created: seed={Seed}, P1={P1}, P2={P2}", Id, seed, player1.Id, player2.Id);
     }
