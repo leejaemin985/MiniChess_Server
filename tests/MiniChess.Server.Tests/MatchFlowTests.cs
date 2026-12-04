@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using MiniChess.Core.Characters.Pieces;
 using MiniChess.Core.Common;
 using MiniChess.Core.Controller;
@@ -254,10 +255,12 @@ public class MatchFlowTests : IClassFixture<WebApplicationFactory<Program>>
     }
 
     // 코어가 명령 처리 중 예외를 던지면 경기를 무효 처리하고 양쪽에 알린다.
+    // 로그에 남은 재현 기록으로 경기를 다시 진행하면 같은 예외가 난다.
     [Fact]
-    public async Task CoreException_AbortsTheMatch()
+    public async Task CoreException_AbortsTheMatch_AndLogsAReplayThatReproducesIt()
     {
-        WebApplicationFactory<Program> server = WithOptions(options => options.CreateGame = GameWithExplodingTrap);
+        var logs = new CapturedLogs();
+        WebApplicationFactory<Program> server = WithOptions(options => options.CreateGame = GameWithExplodingTrap, logs);
         var (a, b, aStart, bStart) = await StartMatchAsync(server);
         await using var _a = a;
         await using var _b = b;
@@ -280,6 +283,10 @@ public class MatchFlowTests : IClassFixture<WebApplicationFactory<Program>>
             Assert.Equal("Aborted", ended.GetProperty("Reason").GetString());
             Assert.Equal(JsonValueKind.Null, ended.GetProperty("Winner").ValueKind);
         }
+
+        string replay = logs.Messages.Where(message => message.Contains("replay=")).Select(message => message[(message.IndexOf("replay=") + "replay=".Length)..]).Single();
+        var thrown = Assert.Throws<InvalidOperationException>(() => MatchRecord.Replay(replay, GameWithExplodingTrap));
+        Assert.Equal("boom", thrown.Message);
     }
 
     private sealed class ExplodingEffect : SkillEffect
@@ -306,11 +313,31 @@ public class MatchFlowTests : IClassFixture<WebApplicationFactory<Program>>
 
     #region Helpers
 
-    private WebApplicationFactory<Program> WithOptions(Action<MatchOptions> configure)
+    private WebApplicationFactory<Program> WithOptions(Action<MatchOptions> configure, CapturedLogs? logs = null)
     {
         var options = new MatchOptions();
         configure(options);
-        return _factory.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton(options)));
+        return _factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.AddSingleton(options);
+            if (logs != null)
+                services.AddSingleton<ILoggerProvider>(logs);
+        }));
+    }
+
+    /// <summary>서버가 남긴 로그 문장을 모은다.</summary>
+    private sealed class CapturedLogs : ILoggerProvider, ILogger
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _messages = new();
+
+        public IReadOnlyCollection<string> Messages => _messages.ToArray();
+
+        public ILogger CreateLogger(string categoryName) => this;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => _messages.Enqueue(formatter(state, exception));
+        public void Dispose() { }
     }
 
     /// <summary>두 클라이언트를 붙여 경기를 시작한다(팀은 서버가 정한다).</summary>

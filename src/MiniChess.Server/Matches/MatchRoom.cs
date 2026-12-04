@@ -14,6 +14,7 @@ namespace MiniChess.Server.Matches;
 ///   - 턴 시간 초과(MatchOptions.TurnTime): 서버가 그 팀의 턴을 끝낸다.
 ///   - 배치 시간 초과(MatchOptions.SetupTime): 서버가 아직 배치하지 않은 팀을 무작위로 배치한다(경기 시드 기반, OnlineMatch.RandomPlacement).
 ///   - 코어 예외: 상태가 처리 도중에 멈췄을 수 있으므로 경기를 무효 처리하고(승자 없음) 양쪽에 알린다.
+///     로그에 재현 기록(MatchRecord: 시드와 상태를 바꾼 명령 순서)을 남겨 MatchRecord.Replay 로 같은 오류를 다시 일으킬 수 있다.
 /// 경기가 끝나면 두 연결을 닫는다. 보내기는 큐에 넣기만 하므로 잠금을 쥔 채 네트워크를 기다리지 않는다.
 /// </summary>
 public sealed class MatchRoom
@@ -38,6 +39,9 @@ public sealed class MatchRoom
     /// <summary>배치 시간 초과 때 무작위 배치에 쓰는 난수(경기 시드에서 만든다. 경기 안의 난수와는 따로).</summary>
     private readonly Random _placementRandom;
 
+    /// <summary>시드와 경기 상태를 바꾼 일의 순서. 서버 오류로 무효 처리할 때 로그에 남긴다.</summary>
+    private readonly MatchRecord _record;
+
     /// <summary>시간을 재고 있는 턴 번호(배치 단계는 0)와 마감 시각. 경기가 끝났으면 null.</summary>
     private int? _timedTurn;
     private DateTime _turnDeadline;
@@ -59,6 +63,7 @@ public sealed class MatchRoom
         long seed = GameRandom.NewSeed();
         _game = options.CreateGame(seed);
         _placementRandom = new Random(unchecked((int)seed));
+        _record = new MatchRecord(seed);
         _logger.LogInformation("Match {Match} created: seed={Seed}, P1={P1}, P2={P2}", Id, seed, player1.Id, player2.Id);
     }
 
@@ -127,9 +132,11 @@ public sealed class MatchRoom
         await _lock.WaitAsync();
         try
         {
-            IReadOnlyList<GameEvent> events = _game.EndByDisconnect(SeatOf(from).Team);
+            Team team = SeatOf(from).Team;
+            IReadOnlyList<GameEvent> events = _game.EndByDisconnect(team);
             if (events.Count > 0)
             {
+                _record.AddDisconnect(team);
                 _logger.LogInformation("Match {Match}: {Connection} disconnected, game ended", Id, from.Id);
                 BroadcastUpdate(events);
             }
@@ -150,14 +157,27 @@ public sealed class MatchRoom
 
         try
         {
-            return CommandExecutor.Execute(_game, team, command);
+            CommandOutcome outcome = CommandExecutor.Execute(_game, team, command);
+            if (outcome.Success)
+                _record.Add(team, command);
+            return outcome;
         }
         catch (Exception exception)
         {
-            _logger.LogError(exception, "Match {Match}: core error while running {Team} {Command}; match aborted",
-                Id, team, MessageTypes.NameOf(command.GetType()));
-            return CommandOutcome.Aborted(_game.Abort());
+            _record.Add(team, command);
+            return CommandOutcome.Aborted(Abort(exception, $"running {team} {MessageTypes.NameOf(command.GetType())}"));
         }
+    }
+
+    /// <summary>
+    /// 서버 오류로 경기를 무효 처리한다(이미 끝났으면 빈 목록). 오류와 함께 재현 기록을 로그에 남긴다:
+    /// replay 값을 MatchRecord.Replay(json, MatchOptions.CreateGame) 에 넣으면 같은 경기를 같은 순서로 다시 진행해 같은 오류를 낸다.
+    /// </summary>
+    private IReadOnlyList<GameEvent> Abort(Exception exception, string doing)
+    {
+        _logger.LogError(exception, "Match {Match}: core error while {Doing}; match aborted. seed={Seed} replay={Replay}",
+            Id, doing, _record.Seed, _record.ToJson());
+        return _game.Abort();
     }
 
     /// <summary>
@@ -179,8 +199,7 @@ public sealed class MatchRoom
             }
             catch (Exception exception)
             {
-                _logger.LogError(exception, "Match {Match}: core error while handling timeout of turn {Turn}; match aborted", Id, turnNumber);
-                events = _game.Abort();
+                events = Abort(exception, $"handling timeout of turn {turnNumber}");
             }
 
             if (events.Count > 0)
@@ -198,6 +217,7 @@ public sealed class MatchRoom
     {
         Team team = _game.State.CurrentTeam;
         _logger.LogInformation("Match {Match}: turn {Turn} ({Team}) timed out, ending turn", Id, turnNumber, team);
+        _record.Add(team, new EndTurnMessage { TurnNumber = turnNumber });
         return _game.EndTurn(new EndTurnRequest(team)).Events;
     }
 
@@ -208,7 +228,9 @@ public sealed class MatchRoom
         foreach (Seat seat in _seats.Where(seat => !_game.State.GetPlayer(seat.Team).HasPlaced))
         {
             _logger.LogInformation("Match {Match}: setup timed out, placing {Team} at random", Id, seat.Team);
-            var response = _game.PlaceUnits(OnlineMatch.RandomPlacement(_game, seat.Team, _placementRandom));
+            PlaceUnitsRequest placement = OnlineMatch.RandomPlacement(_game, seat.Team, _placementRandom);
+            _record.Add(placement, _game.State.TurnNumber);
+            var response = _game.PlaceUnits(placement);
             if (!response.Success)
                 throw new InvalidOperationException($"무작위 배치 실패({seat.Team}): {response.Reason}");
 
@@ -238,9 +260,7 @@ public sealed class MatchRoom
         }
         catch (Exception exception)
         {
-            _logger.LogError(exception, "Match {Match}: could not build state updates; match aborted", Id);
-            if (!_game.State.IsGameOver)
-                _game.Abort();
+            Abort(exception, "building state updates");
             foreach (Seat seat in _seats)
                 seat.Connection.Send(new ErrorMessage { Message = "서버 오류로 경기가 무효 처리되었습니다" });
             return;
