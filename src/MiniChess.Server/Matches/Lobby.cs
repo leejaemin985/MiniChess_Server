@@ -18,12 +18,14 @@ public sealed class Lobby
 
     private readonly object _gate = new();
     private readonly ILogger<Lobby> _logger;
+    private readonly ILogger<MatchRoom> _roomLogger;
     private readonly MatchOptions _options;
     private Session? _waiting;
 
-    public Lobby(ILogger<Lobby> logger, MatchOptions options)
+    public Lobby(ILogger<Lobby> logger, ILogger<MatchRoom> roomLogger, MatchOptions options)
     {
         _logger = logger;
+        _roomLogger = roomLogger;
         _options = options;
     }
 
@@ -116,7 +118,7 @@ public sealed class Lobby
             Session opponent = _waiting;
             _waiting = null;
 
-            var room = new MatchRoom(opponent.Connection, session.Connection, _options, _logger);
+            var room = new MatchRoom(opponent.Connection, session.Connection, _options, _roomLogger);
             room.Start();
             opponent.Room = room;
             session.Room = room;

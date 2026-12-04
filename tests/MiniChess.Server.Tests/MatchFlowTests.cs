@@ -218,6 +218,34 @@ public class MatchFlowTests : IClassFixture<WebApplicationFactory<Program>>
             && unit.GetProperty("CharacterId").GetString() == ChemistPiece.PieceId);
     }
 
+    // 시간 초과를 처리하다 코어가 예외를 던져도(여기서는 시작 칸이 모자라 무작위 배치 불가) 배치 단계에 멈추지 않고 경기를 무효 처리해 양쪽에 알린다.
+    [Fact]
+    public async Task SetupTimeoutError_AbortsTheMatch()
+    {
+        WebApplicationFactory<Program> server = WithOptions(options =>
+        {
+            options.SetupTime = TimeSpan.FromMilliseconds(300);
+            options.CreateGame = GameWithTooFewSpawnCells;
+        });
+        var (a, b, _, _) = await StartMatchAsync(server);
+        await using var _a = a;
+        await using var _b = b;
+
+        foreach (TestClient client in new[] { a, b })
+        {
+            JsonElement ended = await client.NextEventAsync("GameEndedEvent");
+            Assert.Equal("Aborted", ended.GetProperty("Reason").GetString());
+        }
+    }
+
+    /// <summary>팀당 유닛 수가 시작 칸보다 많아 무작위 배치(OnlineMatch.RandomPlacement)가 예외를 던지는 경기.</summary>
+    private static GameController GameWithTooFewSpawnCells(long seed)
+    {
+        GameConfig config = OnlineMatch.CreateConfig(seed);
+        config.Rules.Match.UnitsPerTeam = 99;
+        return GameController.Create(config);
+    }
+
     // 아무것도 보내지 않는(반쯤 끊긴) 연결은 제한 시간 뒤 끊긴 것으로 보고, 전투 중이면 상대가 이긴다.
     [Fact]
     public async Task SilentConnection_TimesOut_AndOpponentWins()
