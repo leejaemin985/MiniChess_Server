@@ -56,9 +56,9 @@ public sealed class MatchRoom
         };
 
         // 시드와 명령 순서만 있으면 경기를 그대로 재현할 수 있다. 시드는 클라이언트에 보내지 않는다(무작위 결과를 미리 알 수 있다).
-        int seed = Random.Shared.Next();
+        long seed = GameRandom.NewSeed();
         _game = options.CreateGame(seed);
-        _placementRandom = new Random(seed);
+        _placementRandom = new Random(unchecked((int)seed));
         _logger.LogInformation("Match {Match} created: seed={Seed}, P1={P1}, P2={P2}", Id, seed, player1.Id, player2.Id);
     }
 

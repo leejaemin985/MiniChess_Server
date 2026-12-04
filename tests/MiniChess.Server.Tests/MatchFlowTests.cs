@@ -288,7 +288,7 @@ public class MatchFlowTests : IClassFixture<WebApplicationFactory<Program>>
     }
 
     /// <summary>화학자의 덫 스킬이 실행 도중 예외를 던지는 경기.</summary>
-    private static GameController GameWithExplodingTrap(int seed)
+    private static GameController GameWithExplodingTrap(long seed)
     {
         GameConfig config = OnlineMatch.CreateConfig(seed);
         var skills = new SkillCatalog();

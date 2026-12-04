@@ -19,7 +19,7 @@ public sealed class MatchOptions
     public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>경기를 만든다(시드). 클라이언트와 같은 설정이어야 한다(ConfigHash).</summary>
-    public Func<int, GameController> CreateGame { get; set; } = OnlineMatch.Create;
+    public Func<long, GameController> CreateGame { get; set; } = OnlineMatch.Create;
 
     /// <summary>클라이언트가 참가할 때 보내야 하는 설정 지문.</summary>
     public string ConfigHash { get; set; } = OnlineMatch.ConfigHash();
