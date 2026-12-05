@@ -13,7 +13,7 @@
 |---|---|
 | `src/MiniChess.Server/Program.cs` | 진입점. `/ws` 에서 WebSocket 을 받아 `Lobby` 에 넘긴다 |
 | `src/MiniChess.Server/Connections/PlayerConnection.cs` | 연결 하나. 텍스트 메시지 받기(무응답 시간 초과), 보내기 큐(잠금을 쥔 채 네트워크를 기다리지 않게) |
-| `src/MiniChess.Server/Matches/Lobby.cs` | 참가 검사(버전, 설정 지문)와 짝짓기. 연결 하나의 수명을 돈다 |
+| `src/MiniChess.Server/Matches/Lobby.cs` | 참가 검사(버전, 설정 지문)와 짝짓기(빠른 대전, 친구 대련 방 코드). 연결 하나의 수명을 돈다 |
 | `src/MiniChess.Server/Matches/MatchRoom.cs` | 경기 하나. 명령, 시간 초과, 끊김을 잠금으로 하나씩 처리하고 팀마다 시점을 걸러 보낸다 |
 | `src/MiniChess.Server/Matches/MatchRecord.cs` | 재현 기록(시드 + 상태를 바꾼 일의 순서)과 다시 진행(`Replay`) |
 | `src/MiniChess.Server/Matches/MatchOptions.cs` | 시간 제한과 경기 생성. 기본값은 Protocol 의 확정 값이고 테스트에서만 바꾼다 |
@@ -31,14 +31,16 @@
 3. **경기를 바꾸는 일은 모두 `MatchRecord.Run` 경로로 실행하고 재현 기록에 넣는다.** 서버가 시간 초과로 대신 하는 일(턴 종료, 무작위 배치)도 그 팀의 명령으로 낸다. 그래서 `Replay` 가 서버와 같은 경기를 만든다.
 4. **각 연결에는 자기 팀 시점만 보낸다.** 스냅샷은 `GetSnapshot(team)`, 이벤트는 `GetVisibleEvents(team, events)`. 상대 덫, 포격 조준 칸, 배치 단계의 상대 배치는 빠진다(숨김 규칙은 Core 의 `GameVisibility`, `GameProjection`).
 5. **경기 시드는 클라이언트에 보내지 않는다.** 무작위 배치 난수도 경기 시드와 따로 만든다(배치 결과로 시드를 좁히지 못하게).
-6. **참가는 버전과 설정이 같을 때만 받는다.** `JoinMatchMessage` 의 `ProtocolVersion` 과 `ConfigHash` 가 서버와 다르면 이유를 `ErrorMessage` 로 보내고 닫는다.
+6. **참가는 버전과 설정이 같을 때만 받는다.** `JoinMatchMessage` 의 `ProtocolVersion` 과 `ConfigHash` 가 서버와 다르거나 없는 방 코드면 이유를 `ErrorMessage` 로 보내고 닫는다.
 
 ## 3. 처리 흐름
 
 ### 연결 하나 (`Lobby.RunAsync`)
-접속 → 첫 메시지가 `JoinMatch` 인지와 버전/설정 지문 확인 → 대기자가 있으면 짝지어 `MatchRoom` 을 만들고 `Start`, 없으면 대기자가 된다 → 메시지 루프(`Ping` 은 `Pong`, 명령은 방으로) → 끊기면 `LeaveAsync`(대기열 정리, 방에 끊김 알림).
-- 짝짓기는 먼저 온 두 명을 묶는다(대기 칸 하나). 방은 서로 독립이라 여러 경기가 동시에 돈다.
-- 방을 연결에 알려 주기 전에 `Start` 로 경기 시작을 보낸다. 짝지은 직후 상대가 끊겨도 경기 시작이 종료 알림보다 먼저 나간다.
+접속 → 첫 메시지가 `JoinMatch` 인지와 버전/설정 지문 확인 → 참가 방식대로 짝짓기(`Enter`) → 메시지 루프(`Ping` 은 `Pong`, 명령은 방으로) → 끊기면 `LeaveAsync`(대기 칸과 방 코드 정리, 방에 끊김 알림).
+- **빠른 대전**(`MatchMode.Quick`): 빠른 대전 대기자가 있으면 짝지어 `MatchRoom` 을 만들고 `Start`, 없으면 대기자가 된다(대기 칸 하나).
+- **친구 대련**: 방 만들기(`CreateRoom`)는 방 코드를 발급해 `RoomCreatedMessage` 로 알려 주고 기다린다. 방 참가(`JoinRoom`)는 그 코드의 방을 만든 사람과 짝짓고 코드를 지운다. 없는 코드면 거절한다. 코드는 암호학적 난수로 만들고 형식은 Protocol 의 `RoomCodes` 다.
+- 두 방식은 서로 섞이지 않는다. 방 목록은 없다. 경기방은 서로 독립이라 여러 경기가 동시에 돈다.
+- 방을 연결에 알려 주기 전에 `Start` 로 경기 시작을 보낸다(`StartMatch`). 짝지은 직후 상대가 끊겨도 경기 시작이 종료 알림보다 먼저 나간다.
 
 ### 경기 하나 (`MatchRoom`)
 - **명령**(`HandleAsync`): 요청 번호 확인 → `Guard(Apply)` → 바뀐 상태를 양쪽에 보냄(`BroadcastUpdate`) → 보낸 쪽에 결과(`CommandResult`). 상태가 결과보다 먼저 가야 보낸 쪽이 결과를 받을 때 이미 새 상태로 그려져 있다.

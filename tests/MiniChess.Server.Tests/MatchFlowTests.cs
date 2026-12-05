@@ -125,6 +125,93 @@ public class MatchFlowTests : IClassFixture<WebApplicationFactory<Program>>
 
     #endregion
 
+    #region Matchmaking
+
+    // 친구 대련: 방을 만든 쪽이 받은 코드로(대소문자 무시) 참가하면 둘이 짝지어진다. 코드는 한 번 쓰면 사라진다.
+    [Fact]
+    public async Task FriendRoom_JoinWithTheCode_StartsTheMatch_AndTheCodeIsUsedOnce()
+    {
+        WebApplicationFactory<Program> server = WithOptions(_ => { });
+        await using TestClient host = await ConnectAsync(server);
+        await using TestClient guest = await ConnectAsync(server);
+        await using TestClient late = await ConnectAsync(server);
+
+        string code = await CreateRoomAsync(host);
+        Assert.True(RoomCodes.IsValid(code));
+        await JoinAsync(guest, MatchMode.JoinRoom, code.ToLowerInvariant());
+
+        JsonElement hostStart = await host.NextAsync("MatchStarted");
+        JsonElement guestStart = await guest.NextAsync("MatchStarted");
+        Assert.NotEqual(hostStart.GetProperty("YourTeam").GetString(), guestStart.GetProperty("YourTeam").GetString());
+
+        await JoinAsync(late, MatchMode.JoinRoom, code);
+        Assert.Contains("방을 찾을 수 없습니다", (await late.NextAsync("Error")).GetProperty("Message").GetString());
+    }
+
+    [Fact]
+    public async Task JoinRoom_WithAnUnknownCode_IsRejected()
+    {
+        await using TestClient client = await ConnectAsync(WithOptions(_ => { }));
+
+        await JoinAsync(client, MatchMode.JoinRoom, "ZZZZZZ");
+
+        Assert.Contains("방을 찾을 수 없습니다", (await client.NextAsync("Error")).GetProperty("Message").GetString());
+    }
+
+    // 방을 만든 사람이 나가면 그 코드로 참가할 수 없다(나간 사람과 짝지어지지 않는다).
+    [Fact]
+    public async Task RoomCode_IsGoneAfterTheHostLeaves()
+    {
+        WebApplicationFactory<Program> server = WithOptions(_ => { });
+        TestClient host = await ConnectAsync(server);
+        string code = await CreateRoomAsync(host);
+        await host.DisposeAsync();
+        await using TestClient guest = await ConnectAsync(server);
+
+        await JoinAsync(guest, MatchMode.JoinRoom, code);
+
+        await guest.NextAsync("Error");
+    }
+
+    // 빠른 대전 대기자와 방을 만든 사람은 서로 짝지어지지 않는다.
+    [Fact]
+    public async Task QuickMatch_AndFriendRooms_DoNotMix()
+    {
+        WebApplicationFactory<Program> server = WithOptions(_ => { });
+        await using TestClient host = await ConnectAsync(server);
+        await using TestClient quick1 = await ConnectAsync(server);
+        await using TestClient quick2 = await ConnectAsync(server);
+        await using TestClient guest = await ConnectAsync(server);
+        string code = await CreateRoomAsync(host);
+
+        await JoinAsync(quick1, MatchMode.Quick);
+        await JoinAsync(quick2, MatchMode.Quick);
+        JsonElement quick1Start = await quick1.NextAsync("MatchStarted");
+        JsonElement quick2Start = await quick2.NextAsync("MatchStarted");
+        Assert.NotEqual(quick1Start.GetProperty("YourTeam").GetString(), quick2Start.GetProperty("YourTeam").GetString());
+
+        await JoinAsync(guest, MatchMode.JoinRoom, code);
+        await host.NextAsync("MatchStarted");
+        await guest.NextAsync("MatchStarted");
+    }
+
+    private static Task JoinAsync(TestClient client, MatchMode mode, string? roomCode = null)
+    {
+        return client.SendAsync(new JoinMatchMessage
+        {
+            ProtocolVersion = ProtocolInfo.Version, ConfigHash = OnlineMatch.ConfigHash(), Mode = mode, RoomCode = roomCode,
+        });
+    }
+
+    /// <summary>방을 만들고 발급받은 코드를 돌려준다.</summary>
+    private static async Task<string> CreateRoomAsync(TestClient host)
+    {
+        await JoinAsync(host, MatchMode.CreateRoom);
+        return (await host.NextAsync("RoomCreated")).GetProperty("RoomCode").GetString()!;
+    }
+
+    #endregion
+
     #region Hardening
 
     [Fact]
