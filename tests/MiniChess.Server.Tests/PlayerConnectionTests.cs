@@ -1,5 +1,6 @@
 using System.Net.WebSockets;
 using System.Text;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using MiniChess.Protocol;
 using MiniChess.Server;
@@ -39,6 +40,36 @@ public class PlayerConnectionTests
 
         Assert.False(socket.Aborted);
         Assert.NotNull(socket.ClosedWith);
+    }
+
+    // 메시지 본문을 남기는 Debug 로그에도 좌석 토큰 값은 남지 않는다.
+    [Fact]
+    public async Task DebugLog_HidesSessionTokens()
+    {
+        var logs = new ListLogger();
+        var connection = new PlayerConnection(new SlowSocket(TimeSpan.Zero), logs, new ServerOptions());
+
+        connection.Send(new GameAssignedMessage { SessionId = "0a1b2c3d4e5f", SessionToken = "secret-token" });
+        await connection.FlushAsync();
+
+        Assert.Contains(logs.Messages, message => message.Contains("GameAssigned") && message.Contains("0a1b2c3d4e5f"));
+        Assert.DoesNotContain(logs.Messages, message => message.Contains("secret-token"));
+    }
+
+    /// <summary>모든 수준의 로그 문장을 모은다.</summary>
+    private sealed class ListLogger : ILogger<PlayerConnection>
+    {
+        public List<string> Messages { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            lock (Messages)
+                Messages.Add(formatter(state, exception));
+        }
     }
 
     /// <summary>보내기마다 지연이 있는 소켓. 보낸 메시지와 닫기/강제 종료를 기록한다.</summary>

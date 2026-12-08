@@ -16,7 +16,7 @@ public sealed class GameSessionOptions
     public TimeSpan SetupTime { get; set; } = TimeSpan.FromSeconds(OnlineMatch.SetupTimeSeconds);
 
     /// <summary>세션을 만든 뒤 두 좌석이 모두 들어와야 하는 시간. 넘으면 경기를 시작하지 않고 세션을 취소한다.</summary>
-    public TimeSpan EnterTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan EnterTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
     /// <summary>
     /// 경기 중 끊긴 좌석이 같은 토큰으로 다시 들어올 수 있는 시간. 지나도 돌아오지 않으면 끊김으로 끝낸다(전투 중이면 상대 승리).

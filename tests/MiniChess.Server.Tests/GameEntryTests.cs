@@ -22,8 +22,8 @@ public class GameEntryTests : IClassFixture<ServerFactory>
     public async Task EnterGame_WithTheTickets_StartsTheMatch()
     {
         GameSessionTicket ticket = NewSession();
-        await using TestClient a = await TestClient.ConnectAsync(_server, "game");
-        await using TestClient b = await TestClient.ConnectAsync(_server, "game");
+        await using TestClient a = await TestClient.ConnectAsync(_server, ProtocolInfo.GamePath);
+        await using TestClient b = await TestClient.ConnectAsync(_server, ProtocolInfo.GamePath);
 
         await a.SendAsync(Enter(ticket.SessionId, ticket.Player1Token));
         await b.SendAsync(Enter(ticket.SessionId, ticket.Player2Token));
@@ -40,7 +40,7 @@ public class GameEntryTests : IClassFixture<ServerFactory>
     public async Task EnterGame_WithAWrongToken_IsRejected()
     {
         GameSessionTicket ticket = NewSession();
-        await using TestClient client = await TestClient.ConnectAsync(_server, "game");
+        await using TestClient client = await TestClient.ConnectAsync(_server, ProtocolInfo.GamePath);
 
         await client.SendAsync(Enter(ticket.SessionId, "not the token"));
 
@@ -51,7 +51,7 @@ public class GameEntryTests : IClassFixture<ServerFactory>
     public async Task EnterGame_FromAnotherProtocolVersion_IsRejected()
     {
         GameSessionTicket ticket = NewSession();
-        await using TestClient client = await TestClient.ConnectAsync(_server, "game");
+        await using TestClient client = await TestClient.ConnectAsync(_server, ProtocolInfo.GamePath);
         EnterGameMessage enter = Enter(ticket.SessionId, ticket.Player1Token);
         enter.ProtocolVersion = ProtocolInfo.Version - 1;
 
@@ -63,7 +63,7 @@ public class GameEntryTests : IClassFixture<ServerFactory>
     [Fact]
     public async Task FirstMessage_MustBeEnterGame()
     {
-        await using TestClient client = await TestClient.ConnectAsync(_server, "game");
+        await using TestClient client = await TestClient.ConnectAsync(_server, ProtocolInfo.GamePath);
 
         await client.SendAsync(Join());
 
@@ -71,12 +71,4 @@ public class GameEntryTests : IClassFixture<ServerFactory>
     }
 
     private GameSessionTicket NewSession() => _server.Services.GetRequiredService<GameHost>().TryCreate()!;
-
-    private static EnterGameMessage Enter(string sessionId, string token)
-    {
-        return new EnterGameMessage
-        {
-            ProtocolVersion = ProtocolInfo.Version, ConfigHash = OnlineMatch.ConfigHash(), SessionId = sessionId, SessionToken = token,
-        };
-    }
 }

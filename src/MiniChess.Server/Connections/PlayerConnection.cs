@@ -1,5 +1,6 @@
 using System.Net.WebSockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using MiniChess.Protocol;
 using MiniChess.Server.Game;
@@ -11,7 +12,7 @@ namespace MiniChess.Server.Connections;
 ///   - 보내기: Send 는 보낼 메시지를 큐에 넣기만 하고 바로 돌아온다(경기 잠금을 쥔 채 네트워크를 기다리지 않는다).
 ///     보내기 루프가 하나씩 보내며, 제한 시간 안에 못 보내거나 큐가 넘치면(상대가 받지 않음) 연결을 끊는다.
 ///   - 받기: 한 곳(연결의 메시지 루프)에서만 차례로 부른다. 제한 시간(ServerOptions.ConnectionTimeout) 동안 아무 메시지도 오지 않으면 끊긴 것으로 본다.
-/// 메시지 본문은 Debug 로그로만 남긴다(appsettings 에서 "MiniChess.Server.Connections": "Debug" 로 켠다).
+/// 메시지 본문은 Debug 로그로만 남긴다(appsettings 에서 "MiniChess.Server.Connections": "Debug" 로 켠다). 좌석 토큰 값은 가린다.
 /// </summary>
 public sealed class PlayerConnection : IGameClient
 {
@@ -20,6 +21,9 @@ public sealed class PlayerConnection : IGameClient
 
     /// <summary>보내지 못하고 쌓인 메시지가 이만큼이면 상대가 받지 않는 것으로 보고 끊는다.</summary>
     private const int MaxQueuedMessages = 256;
+
+    /// <summary>메시지 본문 안의 좌석 토큰 값. 로그에 남기지 않는다.</summary>
+    private static readonly Regex TokenValue = new("\"SessionToken\"\\s*:\\s*\"[^\"]*\"", RegexOptions.Compiled);
 
     private readonly WebSocket _socket;
     private readonly ILogger _logger;
@@ -80,7 +84,8 @@ public sealed class PlayerConnection : IGameClient
                     return null;
 
                 string text = Encoding.UTF8.GetString(_message.GetBuffer(), 0, (int)_message.Length);
-                _logger.LogDebug("[{Connection}] <= {Message}", Id, Shorten(text));
+                if (_logger.IsEnabled(LogLevel.Debug))
+                    _logger.LogDebug("[{Connection}] <= {Message}", Id, ForLog(text));
                 return text;
             }
         }
@@ -103,13 +108,14 @@ public sealed class PlayerConnection : IGameClient
     public void Send(ServerMessage message)
     {
         string json = ProtocolJson.Encode(message);
-        _logger.LogDebug("[{Connection}] => {Message}", Id, Shorten(json));
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("[{Connection}] => {Message}", Id, ForLog(json));
 
         if (_outbox.Writer.TryWrite(new Outgoing(json, null)))
             return;
 
         if (_closing)
-            _logger.LogDebug("[{Connection}] dropped after close: {Message}", Id, Shorten(json));
+            _logger.LogDebug("[{Connection}] dropped after close: {Message}", Id, ForLog(json));
         else
             Abort("send queue full");
     }
@@ -170,5 +176,10 @@ public sealed class PlayerConnection : IGameClient
         _socket.Abort();
     }
 
-    private static string Shorten(string text) => text.Length <= MaxLoggedChars ? text : text[..MaxLoggedChars] + $"... ({text.Length} chars)";
+    /// <summary>로그에 남길 메시지 본문: 좌석 토큰 값(GameAssigned, EnterGame)을 가리고 길면 자른다.</summary>
+    private static string ForLog(string json)
+    {
+        string text = TokenValue.Replace(json, "\"SessionToken\":\"(hidden)\"");
+        return text.Length <= MaxLoggedChars ? text : text[..MaxLoggedChars] + $"... ({text.Length} chars)";
+    }
 }

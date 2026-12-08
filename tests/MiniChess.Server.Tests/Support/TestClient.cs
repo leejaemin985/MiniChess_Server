@@ -17,6 +17,9 @@ public sealed class TestClient : IAsyncDisposable
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private bool _disposed;
 
+    /// <summary>서버가 연결을 닫으며 보낸 이유. 아직 닫히지 않았으면 null.</summary>
+    private string? _closeReason;
+
     private TestClient(WebSocket socket)
     {
         _socket = socket;
@@ -25,7 +28,7 @@ public sealed class TestClient : IAsyncDisposable
     /// <summary>마지막으로 받은 경기 상태(MatchStarted 또는 StateUpdate 의 본문).</summary>
     public JsonElement? LatestUpdate { get; private set; }
 
-    /// <summary>서버의 path(로비 "ws", 인게임 "game")에 붙는다.</summary>
+    /// <summary>서버의 path(로비 "ws", 인게임 ProtocolInfo.GamePath)에 붙는다.</summary>
     public static async Task<TestClient> ConnectAsync(WebApplicationFactory<Program> server, string path = "ws")
     {
         WebSocket socket = await server.Server.CreateWebSocketClient()
@@ -76,7 +79,7 @@ public sealed class TestClient : IAsyncDisposable
                 return found.GetProperty("Payload");
             }
 
-            await ReceiveAsync();
+            await ReceiveOrFailAsync(type);
         }
     }
 
@@ -92,11 +95,28 @@ public sealed class TestClient : IAsyncDisposable
                     return envelope.GetProperty("Payload");
             }
 
-            await ReceiveAsync();
+            await ReceiveOrFailAsync(type);
         }
     }
 
-    private async Task ReceiveAsync()
+    /// <summary>서버가 연결을 닫을 때까지 남은 메시지를 받아 쌓고, 닫은 이유를 돌려준다.</summary>
+    public async Task<string?> WaitClosedAsync()
+    {
+        while (await ReceiveAsync())
+        {
+        }
+
+        return _closeReason;
+    }
+
+    private async Task ReceiveOrFailAsync(string waitingFor)
+    {
+        if (!await ReceiveAsync())
+            Assert.Fail($"{waitingFor} 를 받기 전에 서버가 연결을 닫음: {_closeReason}");
+    }
+
+    /// <summary>메시지 하나를 받아 쌓는다. 서버가 연결을 닫았으면 false(5초 안에 아무것도 오지 않으면 실패).</summary>
+    private async Task<bool> ReceiveAsync()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var buffer = new byte[64 * 1024];
@@ -108,6 +128,12 @@ public sealed class TestClient : IAsyncDisposable
             stream.Write(buffer, 0, result.Count);
         }
         while (!result.EndOfMessage);
+
+        if (result.MessageType == WebSocketMessageType.Close)
+        {
+            _closeReason = result.CloseStatusDescription;
+            return false;
+        }
 
         Assert.Equal(WebSocketMessageType.Text, result.MessageType);
         JsonElement message = JsonDocument.Parse(stream.ToArray()).RootElement.Clone();
@@ -123,6 +149,7 @@ public sealed class TestClient : IAsyncDisposable
             LatestUpdate = payload;
 
         _messages.Add(message);
+        return true;
     }
 
     public async ValueTask DisposeAsync()

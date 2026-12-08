@@ -1,3 +1,4 @@
+using MiniChess.Protocol;
 using MiniChess.Server;
 using MiniChess.Server.Connections;
 using MiniChess.Server.Entry;
@@ -21,6 +22,7 @@ builder.Services.AddSingleton(services => Settings<GameHostOptions>(services, "G
 builder.Services.AddSingleton(services => Settings<GameSessionOptions>(services, "GameSession"));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<GameHost>();
+builder.Services.AddSingleton<Matchmaker>();
 builder.Services.AddSingleton<Lobby>();
 builder.Services.AddSingleton<GameEntry>();
 
@@ -29,21 +31,21 @@ app.UseWebSockets();
 
 // 서버를 끌 때(Ctrl+C 등): 연결이 끊기기 전에 짝짓기를 멈추고 기다리던 연결을 닫은 뒤, 남은 경기를 승자 없이 끝낸다.
 // 이렇게 하지 않으면 서버가 연결을 끊는 순서대로 먼저 끊긴 쪽이 진다. 여기서 미리 만들어 두므로 설정 오류도 시작할 때 드러난다.
-Lobby lobby = app.Services.GetRequiredService<Lobby>();
+Matchmaker matchmaker = app.Services.GetRequiredService<Matchmaker>();
 GameHost games = app.Services.GetRequiredService<GameHost>();
 app.Lifetime.ApplicationStopping.Register(() =>
 {
-    lobby.Shutdown();
+    matchmaker.Shutdown();
     games.Shutdown();
 });
 
 app.MapGet("/", () => "MiniChess server");
 
 // 클라이언트 접속 지점. 메시지 형식은 MiniChess.Protocol.ProtocolJson 참고.
-// 로비 연결: 참가(JoinMatch)와 짝짓기. 짝지으면 그 연결로 경기까지 한다.
+// 로비 연결: 참가(JoinMatch)와 짝짓기. 짝지어지면 경기 배정(GameAssigned)을 보내고 닫는다.
 MapClientSocket("/ws", (services, connection, cancellation) => services.GetRequiredService<Lobby>().RunAsync(connection, cancellation));
-// 인게임 연결: 세션 Id 와 좌석 토큰으로 입장(EnterGame)한다.
-MapClientSocket("/game", (services, connection, cancellation) => services.GetRequiredService<GameEntry>().RunAsync(connection, cancellation));
+// 인게임 연결: 배정받은 세션 Id 와 좌석 토큰으로 입장(EnterGame)해 경기를 한다. 경로는 로비 주소에 대한 상대 경로(ProtocolInfo.GamePath).
+MapClientSocket("/" + ProtocolInfo.GamePath, (services, connection, cancellation) => services.GetRequiredService<GameEntry>().RunAsync(connection, cancellation));
 
 app.Run();
 

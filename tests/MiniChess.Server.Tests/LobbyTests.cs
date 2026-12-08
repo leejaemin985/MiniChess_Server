@@ -7,7 +7,10 @@ using static MiniChess.Server.Tests.Support.MatchSteps;
 
 namespace MiniChess.Server.Tests;
 
-/// <summary>로비 연결(/ws): 참가 검사(버전, 설정 지문), 연결 확인, 짝짓기(빠른 대전, 친구 대련 방 코드).</summary>
+/// <summary>
+/// 로비 연결(/ws): 참가 검사(버전, 설정 지문), 연결 확인, 짝짓기(빠른 대전, 친구 대련 방 코드)와 경기 배정.
+/// 짝짓기 규칙의 세부(방 목록, 퇴장, 서버 종료)는 MatchmakerTests 가 소켓 없이 본다.
+/// </summary>
 public class LobbyTests : IClassFixture<ServerFactory>
 {
     private readonly ServerFactory _server;
@@ -64,9 +67,25 @@ public class LobbyTests : IClassFixture<ServerFactory>
 
     #region Matchmaking
 
+    // 짝지어지면 두 사람이 같은 세션의 서로 다른 좌석 토큰을 받고, 로비 연결은 닫힌다(경기는 인게임 연결로 한다).
+    [Fact]
+    public async Task QuickMatch_AssignsBothToOneSession_AndClosesTheLobbyConnections()
+    {
+        var server = _server.With();
+        await using TestClient a = await TestClient.ConnectAsync(server);
+        await using TestClient b = await TestClient.ConnectAsync(server);
+
+        await a.SendAsync(Join());
+        await b.SendAsync(Join());
+
+        AssertSameSession(await a.NextAsync("GameAssigned"), await b.NextAsync("GameAssigned"));
+        Assert.Equal("game assigned", await a.WaitClosedAsync());
+        Assert.Equal("game assigned", await b.WaitClosedAsync());
+    }
+
     // 친구 대련: 방을 만든 쪽이 받은 코드로(대소문자 무시) 참가하면 둘이 짝지어진다. 코드는 한 번 쓰면 사라진다.
     [Fact]
-    public async Task FriendRoom_JoinWithTheCode_StartsTheMatch_AndTheCodeIsUsedOnce()
+    public async Task FriendRoom_JoinWithTheCode_AssignsAGame_AndTheCodeIsUsedOnce()
     {
         var server = _server.With();
         await using TestClient host = await TestClient.ConnectAsync(server);
@@ -77,9 +96,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
         Assert.True(RoomCodes.IsValid(code));
         await guest.SendAsync(Join(MatchMode.JoinRoom, code.ToLowerInvariant()));
 
-        JsonElement hostStart = await host.NextAsync("MatchStarted");
-        JsonElement guestStart = await guest.NextAsync("MatchStarted");
-        Assert.NotEqual(hostStart.GetProperty("YourTeam").GetString(), guestStart.GetProperty("YourTeam").GetString());
+        AssertSameSession(await host.NextAsync("GameAssigned"), await guest.NextAsync("GameAssigned"));
 
         await late.SendAsync(Join(MatchMode.JoinRoom, code));
         Assert.Contains("방을 찾을 수 없습니다", (await late.NextAsync("Error")).GetProperty("Message").GetString());
@@ -123,13 +140,13 @@ public class LobbyTests : IClassFixture<ServerFactory>
 
         await quick1.SendAsync(Join(MatchMode.Quick));
         await quick2.SendAsync(Join(MatchMode.Quick));
-        JsonElement quick1Start = await quick1.NextAsync("MatchStarted");
-        JsonElement quick2Start = await quick2.NextAsync("MatchStarted");
-        Assert.NotEqual(quick1Start.GetProperty("YourTeam").GetString(), quick2Start.GetProperty("YourTeam").GetString());
+        JsonElement quickGame = await quick1.NextAsync("GameAssigned");
+        AssertSameSession(quickGame, await quick2.NextAsync("GameAssigned"));
 
         await guest.SendAsync(Join(MatchMode.JoinRoom, code));
-        await host.NextAsync("MatchStarted");
-        await guest.NextAsync("MatchStarted");
+        JsonElement friendGame = await host.NextAsync("GameAssigned");
+        AssertSameSession(friendGame, await guest.NextAsync("GameAssigned"));
+        Assert.NotEqual(quickGame.GetProperty("SessionId").GetString(), friendGame.GetProperty("SessionId").GetString());
     }
 
     // 세션 수가 다 차면 새로 짝지어지는 쪽만 거절한다. 기다리던 쪽은 계속 기다리다 경기 하나가 끝나 자리가 나면 짝지어진다.
@@ -150,8 +167,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
         await a.DisposeAsync();
         await WaitUntilAsync(() => server.Services.GetRequiredService<GameHost>().Count == 0);
         await next.SendAsync(Join());
-        await waiter.NextAsync("MatchStarted");
-        await next.NextAsync("MatchStarted");
+        AssertSameSession(await waiter.NextAsync("GameAssigned"), await next.NextAsync("GameAssigned"));
     }
 
     /// <summary>방을 만들고 발급받은 코드를 돌려준다.</summary>
@@ -159,6 +175,13 @@ public class LobbyTests : IClassFixture<ServerFactory>
     {
         await host.SendAsync(Join(MatchMode.CreateRoom));
         return (await host.NextAsync("RoomCreated")).GetProperty("RoomCode").GetString()!;
+    }
+
+    /// <summary>두 경기 배정이 같은 세션의 서로 다른 좌석 토큰인지.</summary>
+    private static void AssertSameSession(JsonElement first, JsonElement second)
+    {
+        Assert.Equal(first.GetProperty("SessionId").GetString(), second.GetProperty("SessionId").GetString());
+        Assert.NotEqual(first.GetProperty("SessionToken").GetString(), second.GetProperty("SessionToken").GetString());
     }
 
     #endregion

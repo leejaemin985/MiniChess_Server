@@ -1,6 +1,6 @@
 # MiniChess Server
 
-미니체스 온라인 대전 서버다. ASP.NET Core(net8.0) WebSocket 으로 클라이언트를 받아 둘씩 짝짓고, 짝마다 인게임 세션을 열어 경기를 진행한다.
+미니체스 온라인 대전 서버다. ASP.NET Core(net8.0) WebSocket 으로 클라이언트를 받아 로비에서 둘씩 짝짓고, 짝마다 인게임 세션을 배정한다. 클라이언트는 배정받은 세션에 인게임 연결로 따로 들어가 경기를 한다.
 경기 규칙과 메시지 형식은 직접 갖지 않고 `Core/` 서브모듈(`MiniChess_Core`)의 `MiniChess.Core` 와 `MiniChess.Protocol` 을 쓴다.
 
 이 문서는 코드를 처음 읽는 사람(AI 포함)이 어디를 보면 되는지 빠르게 찾게 하는 지도다.
@@ -14,19 +14,22 @@
 | 계층 | 하는 일 | 위치 |
 |---|---|---|
 | 진입 | 접속을 받아 첫 메시지를 검사(버전, 설정 지문)하고 로비나 인게임으로 넘긴다 | `src/MiniChess.Server/Entry/`, `Program.cs` |
-| 로비 | 짝짓기(빠른 대전, 친구 대련 방 코드). 짝이 되면 인게임 세션을 만든다 | `src/MiniChess.Server/Matches/Lobby.cs` |
+| 로비 | 방 목록과 짝짓기(빠른 대전, 친구 대련 방 코드). 방이 차면 인게임 세션을 만들어 배정한다 | `src/MiniChess.Server/Matches/` |
 | 인게임 | 경기 세션. 좌석 토큰으로 들어온 연결만 받아 경기를 진행한다. 로비와 ASP.NET 을 모른다 | `src/MiniChess.Server.Game/`(별도 라이브러리) |
 
 | 경로 | 내용 |
 |---|---|
-| `src/MiniChess.Server/Program.cs` | 진입점. 운영 설정을 읽고, `/ws`(로비 연결)와 `/game`(인게임 연결)에서 WebSocket 을 받아 연결로 감싸 넘긴다. 서버를 끌 때의 처리(3장)를 건다 |
+| `src/MiniChess.Server/Program.cs` | 진입점. 운영 설정을 읽고, `/ws`(로비 연결)와 `/game`(인게임 연결, Protocol 의 `ProtocolInfo.GamePath`)에서 WebSocket 을 받아 연결로 감싸 넘긴다. 서버를 끌 때의 처리(3장)를 건다 |
 | `src/MiniChess.Server/appsettings.json` | 서버 운영 설정(`MiniChess` 절). 항목은 3장 "운영 설정" |
 | `src/MiniChess.Server/ServerOptions.cs` | 연결 설정(무응답 제한, 보내기 제한)과 설정 지문 |
-| `src/MiniChess.Server/Connections/PlayerConnection.cs` | 연결 하나. 텍스트 메시지 받기(무응답 시간 초과), 보내기 큐(잠금을 쥔 채 네트워크를 기다리지 않게). 세션에는 `IGameClient` 로 넘어간다 |
+| `src/MiniChess.Server/Connections/PlayerConnection.cs` | 연결 하나. 텍스트 메시지 받기(무응답 시간 초과), 보내기 큐(잠금을 쥔 채 네트워크를 기다리지 않게). 짝짓기와 세션에는 `IGameClient` 로 넘어간다 |
 | `src/MiniChess.Server/Entry/EntryCheck.cs` | 참가와 입장에 공통인 버전/설정 지문 검사와 거절 |
 | `src/MiniChess.Server/Entry/GameEntry.cs` | 인게임 연결 하나의 수명: `EnterGame` 검사 → 토큰으로 입장 → 메시지 루프 → 퇴장 |
-| `src/MiniChess.Server/Entry/SeatMessages.cs` | 참가나 입장을 마친 연결의 메시지 처리(Ping, 명령을 좌석으로) |
-| `src/MiniChess.Server/Matches/Lobby.cs` | 짝짓기와 로비 연결 하나의 수명. 짝지으면 세션을 만들고 로비 연결을 서버 안에서 좌석에 앉힌다(3장) |
+| `src/MiniChess.Server/Entry/SeatMessages.cs` | 좌석에 들어간 인게임 연결의 메시지 처리(Ping, 명령을 좌석으로) |
+| `src/MiniChess.Server/Matches/Lobby.cs` | 로비 연결 하나의 수명: `JoinMatch` 검사 → 짝짓기 → 기다리며 Ping 응답 → 퇴장 |
+| `src/MiniChess.Server/Matches/Matchmaker.cs` | 짝짓기 규칙. 방을 찾거나 만들고, 방이 차면 세션을 만들어 `GameAssigned` 를 보내고 로비 연결을 닫는다. 서버를 끌 때 기다리던 연결을 닫는다 |
+| `src/MiniChess.Server/Matches/RoomRegistry.cs` | 서버의 방 목록(기다리는 방). 방 코드, 사람, 종류로 찾는다. 방 코드 발급 |
+| `src/MiniChess.Server/Matches/Room.cs` | 방 하나(종류, 방 코드, 들어온 사람)와 방 종류(`RoomKind`) |
 | `src/MiniChess.Server.Game/GameHost.cs` | 도는 세션 목록. 세션을 만들어 좌석 토큰을 내주고(`TryCreate`, 세션 수 제한), 토큰으로 들어오는 연결을 좌석에 앉힌다(`Enter`). 서버를 끌 때 남은 세션을 끝낸다(`Shutdown`) |
 | `src/MiniChess.Server.Game/GameHostOptions.cs` | 세션 목록 운영 설정(동시 세션 수) |
 | `src/MiniChess.Server.Game/GameSession.cs` | 경기 하나. 입장, 명령, 시간 초과, 끊김과 재접속, 서버 종료를 잠금으로 하나씩 처리하고 팀마다 시점을 걸러 보낸다 |
@@ -36,7 +39,7 @@
 | `src/MiniChess.Server.Game/MatchRecord.cs` | 재현 기록(시드 + 상태를 바꾼 일의 순서)과 다시 진행(`Replay`) |
 | `src/MiniChess.Server.Game/IGameClient.cs` | 세션이 아는 연결의 모양(보내기, 닫기) |
 | `tests/MiniChess.Server.Game.Tests/` | 인게임 단위 테스트. 가짜 연결(`FakeClient`)과 가짜 시계(`FakeTimeProvider`)로 소켓과 실제 대기 없이 돈다. `GameSessionTests`(세션 하나), `GameHostTests`(세션 수 제한, 서버 종료, 여러 세션 동시 진행) |
-| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트. `LobbyTests`(참가 검사, 짝짓기, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(경기 흐름, 서버 종료) |
+| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `LobbyTests`(참가 검사, 짝짓기와 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(로비 → 인게임 연결로 경기 흐름, 서버 종료). 소켓 없는 단위 테스트: `MatchmakerTests`(짝짓기 규칙), `PlayerConnectionTests`(보내기 큐, 로그의 토큰 가림) |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 |
 | `StartServer.bat` | 같은 네트워크(LAN)에서 열기. 포트 5055, 주소 `ws://<이 PC IP>:5055/ws` |
 
@@ -47,7 +50,7 @@
 
 1. **경기 상태는 `GameSession` 만 바꾸고, 잠금(`_lock`) 안에서 한 번에 하나씩 바꾼다.** 입장, 명령, 시간 초과, 끊김이 동시에 와도 차례로 처리된다. 잠금 안에서는 네트워크를 기다리지 않는다(`IGameClient.Send` 는 큐에 넣기만 한다).
 2. **인게임(`MiniChess.Server.Game`)은 로비와 호스트를 모른다.** 이 라이브러리는 Core 만 참조한다. 연결은 `IGameClient`, 시간은 `TimeProvider` 로만 다룬다. 밖에서는 `GameHost` 와 `GameSeat` 으로만 세션을 다룬다.
-3. **좌석에는 토큰으로만 들어간다.** 토큰을 가진 연결이 그 좌석(팀)의 주인이다. 토큰 값은 로그에 남기지 않는다(`SessionToken`, `GameSessionTicket` 의 `ToString` 은 값을 숨긴다).
+3. **좌석에는 토큰으로만 들어간다.** 토큰을 가진 연결이 그 좌석(팀)의 주인이다. 토큰은 배정받은 사람에게만 보낸다(`GameAssigned`). 토큰 값은 로그에 남기지 않는다(`SessionToken`, `GameSessionTicket` 의 `ToString` 은 값을 숨기고, 연결의 메시지 본문 Debug 로그도 토큰 값을 가린다).
 4. **코어 예외는 경기 무효로 바꾼다.** 경기를 바꾸는 코어 호출은 `Guard` 안에서, 시점(스냅샷, 이벤트) 만들기는 `SendViews` 안에서 한다. 새 진입점을 만들어도 이 둘을 거치게 한다. 무효 처리하면 로그에 재현 기록이 남는다(4장).
 5. **경기를 바꾸는 일은 모두 `MatchRecord.Run` 경로로 실행하고 재현 기록에 넣는다.** 서버가 시간 초과로 대신 하는 일(턴 종료, 무작위 배치)도 그 팀의 명령으로 낸다. 그래서 `Replay` 가 서버와 같은 경기를 만든다.
 6. **각 연결에는 자기 팀 시점만 보낸다.** 스냅샷은 `GetSnapshot(team)`, 이벤트는 `GetVisibleEvents(team, events)`. 상대 덫, 포격 조준 칸, 배치 단계의 상대 배치는 빠진다(숨김 규칙은 Core 의 `GameVisibility`, `GameProjection`).
@@ -56,16 +59,22 @@
 
 ## 3. 처리 흐름
 
+클라이언트 한 명의 흐름: 로비 연결(`/ws`)로 참가 → 짝지어지면 `GameAssigned`(세션 Id, 내 좌석 토큰)를 받고 로비 연결이 닫힘 → 인게임 연결(`/game`)로 `EnterGame` → 두 사람이 다 들어오면 `MatchStarted` 부터 경기.
+
 ### 로비 연결 하나 (`/ws`, `Lobby.RunAsync`)
-접속 → 첫 메시지가 `JoinMatch` 인지와 버전/설정 지문 확인 → 참가 방식대로 짝짓기(`Enter`) → 메시지 루프(`Ping` 은 `Pong`, 명령은 좌석으로) → 끊기면 `LeaveAsync`(대기 칸과 방 코드 정리, 좌석에서 나감).
-- **빠른 대전**(`MatchMode.Quick`): 빠른 대전 대기자가 있으면 짝짓고, 없으면 대기자가 된다(대기 칸 하나).
-- **친구 대련**: 방 만들기(`CreateRoom`)는 방 코드를 발급해 `RoomCreatedMessage` 로 알려 주고 기다린다. 방 참가(`JoinRoom`)는 그 코드의 방을 만든 사람과 짝짓고 코드를 지운다. 없는 코드면 거절한다. 코드는 암호학적 난수로 만들고 형식은 Protocol 의 `RoomCodes` 다.
-- 두 방식은 서로 섞이지 않는다. 방 목록은 없다.
-- **짝지은 뒤**: `GameHost.TryCreate` 로 세션을 만들고, 받은 토큰으로 두 로비 연결을 서버 안에서 바로 좌석에 앉힌다(먼저 기다리던 쪽이 Player1). 클라이언트가 아직 인게임 연결로 따로 들어오지 않기 때문이다. 두 번째 좌석이 차는 순간 세션이 경기 시작을 보낸다. 짝짓기와 좌석 앉히기를 로비 잠금(`_gate`) 안에서 하므로, 짝지어지는 순간 한쪽이 끊겨도 경기 시작이 종료 알림보다 먼저 나간다.
-- **서버가 가득 참**: 세션 수가 `MaxSessions` 에 차서 세션을 만들 수 없으면 새로 온 쪽만 "서버가 가득 찼습니다" 로 거절한다. 기다리던 쪽(빠른 대전 대기자, 방을 만든 사람과 그 방 코드)은 그대로 남아, 경기 하나가 끝나 자리가 나면 다음 참가자와 짝지어진다.
+접속 → 첫 메시지가 `JoinMatch` 인지와 버전/설정 지문 확인 → 짝짓기(`Matchmaker.Join`) → 기다리며 `Ping` 에 `Pong`(경기 명령은 거절) → 경기가 배정되면 서버가 닫음 → 끊기면 `Matchmaker.Leave`(기다리던 방에서 나감).
+
+### 짝짓기 (`Matchmaker`, `RoomRegistry`)
+서버 안의 방 목록(`RoomRegistry`)에 짝을 기다리는 방들이 있다. 방마다 종류(`RoomKind`), 친구 대련 방 코드, 들어온 사람(최대 2)이 있다. 모든 처리는 `Matchmaker` 잠금 하나로 차례로 한다.
+- **빠른 대전**(`MatchMode.Quick`): 자리가 남은 빠른 대전 방에 들어가고, 없으면 새 방을 만들어 기다린다.
+- **친구 대련**: 방 만들기(`CreateRoom`)는 친구 대련 방을 만들어 방 코드를 `RoomCreatedMessage` 로 알려 주고 기다린다. 방 참가(`JoinRoom`)는 그 코드의 방에 들어간다. 없는 코드면 거절한다. 코드는 암호학적 난수로 만들고 형식은 Protocol 의 `RoomCodes` 다.
+- 두 종류는 서로 섞이지 않는다. 방 목록을 보여 주는 기능은 아직 없다.
+- **경기 배정**: 방이 차면 `GameHost.TryCreate` 로 세션을 만들고, 먼저 들어온 사람부터 Player1, Player2 좌석 토큰을 `GameAssignedMessage` 로 보낸 뒤 로비 연결을 닫는다. 방은 목록에서 빠진다(경기가 끝나도 방으로 돌아가지 않는다).
+- **서버가 가득 참**: 세션 수가 `MaxSessions` 에 차서 세션을 만들 수 없으면 새로 온 쪽만 "서버가 가득 찼습니다" 로 거절하고 방에 넣지 않는다. 기다리던 방과 사람은 그대로 남아, 경기 하나가 끝나 자리가 나면 다음 참가자와 짝지어진다.
+- **배정 뒤 들어오지 않음**: 짝지어지는 순간 한쪽이 끊겼거나 인게임 연결을 열지 못하면, 들어온 쪽은 `EnterTimeout` 동안 기다린 뒤 "상대가 입장하지 않아 경기가 취소되었습니다" 를 받는다.
 
 ### 인게임 연결 하나 (`/game`, `GameEntry.RunAsync`)
-접속 → 첫 메시지가 `EnterGame` 인지와 버전/설정 지문 확인 → `GameHost.Enter(세션 Id, 토큰)` → 메시지 루프(로비와 같은 `SeatMessages`) → 끊기면 좌석에서 나간다. 지금 클라이언트는 이 연결을 쓰지 않는다(테스트가 쓴다).
+접속 → 첫 메시지가 `EnterGame` 인지와 버전/설정 지문 확인 → `GameHost.Enter(세션 Id, 토큰)` → 메시지 루프(`SeatMessages`: `Ping` 은 `Pong`, 명령은 좌석으로) → 끊기면 좌석에서 나간다.
 
 ### 세션 하나 (`GameSession`)
 - **단계**: 입장 대기(`WaitingForPlayers`) → 경기 중(`Running`, 배치와 전투) → 끝(`Ended`). 끝나면 앉은 연결을 닫고 `GameHost` 목록에서 빠진다.
@@ -81,7 +90,7 @@
 
 ### 서버 종료 (`Program.cs` 의 `ApplicationStopping`)
 Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로 한다. 이렇게 하지 않으면 서버가 연결을 끊는 순서대로 먼저 끊긴 쪽이 진다.
-1. `Lobby.Shutdown`: 더는 참가를 받지 않고, 짝을 기다리던 연결(빠른 대전 대기자, 방을 만든 사람)에 "서버 점검으로 대기가 취소되었습니다" 를 보내고 닫는다.
+1. `Matchmaker.Shutdown`: 더는 참가를 받지 않고, 방에서 짝을 기다리던 연결(빠른 대전 대기자, 방을 만든 사람)에 "서버 점검으로 대기가 취소되었습니다" 를 보내고 닫는다.
 2. `GameHost.Shutdown`: 더는 세션을 만들지 않고, 남은 세션을 모두 끝낸다(`GameSession.Shutdown`). 경기 중(배치 단계 포함)이면 승자 없는 무효 처리 이벤트(`GameEndReason.Aborted`)를 보낸 뒤 "서버 점검으로 경기가 무효 처리되었습니다" 오류를 보낸다. 클라이언트는 나중에 받은 이 문구를 안내로 띄운다. 입장 대기 중이면 "서버 점검으로 경기가 취소되었습니다" 를 보낸다. 서버 오류가 아니므로 재현 기록은 남기지 않는다.
 - 아직 첫 메시지(참가, 입장)를 보내지 않은 연결은 닫지 않는다. 호스트의 종료 대기 시간이 지나면 끊긴다.
 
@@ -92,7 +101,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | 절:항목 | 기본값 | 뜻 | 코드 |
 |---|---|---|---|
 | `GameHost:MaxSessions` | 100 | 동시에 둘 수 있는 세션 수(입장 대기 포함). 다 차면 새로 짝지어지는 쪽을 거절한다 | `GameHostOptions` |
-| `GameSession:EnterTimeout` | 30초 | 세션을 만든 뒤 두 좌석이 다 들어와야 하는 시간. 넘으면 취소한다 | `GameSessionOptions` |
+| `GameSession:EnterTimeout` | 15초 | 경기를 배정한 뒤 두 사람이 인게임 연결로 다 들어와야 하는 시간. 넘으면 취소한다 | `GameSessionOptions` |
 | `GameSession:ReconnectGrace` | 0 | 경기 중 끊긴 좌석이 같은 토큰으로 돌아올 수 있는 시간. 0 이면 끊기는 즉시 끝낸다 | `GameSessionOptions` |
 | `Server:SendTimeout` | 10초 | 보내기 하나의 제한 시간. 넘거나 보내기 큐가 넘치면 끊는다 | `ServerOptions` |
 
@@ -107,7 +116,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 ## 4. 로그와 재현
 
-- 한 줄 로그에 접속/끊김, 세션 생성과 종료(그때 도는 세션 수), 입장, 명령 결과, 시간 초과, 서버 종료가 남는다. 세션 수가 다 차서 거절하면 경고(`Session refused: ...`)가 남는다. 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다.
+- 한 줄 로그에 접속/끊김, 방 만들기와 들어가기(그때 기다리는 방 수), 경기 배정, 세션 생성과 종료(그때 도는 세션 수), 입장, 명령 결과, 시간 초과, 서버 종료가 남는다. 세션 수가 다 차서 거절하면 경고(`Session refused: ...`)가 남는다. 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다(좌석 토큰 값은 가려진다).
 - 무효 처리하면 오류 로그에 `seed=... replay={...}` 가 남는다. `replay` 값을 `MatchRecord.Replay(json, GameSessionOptions.CreateGame)`(기본 `OnlineMatch.Create`)에 넣으면 같은 경기를 같은 순서로 다시 진행해 같은 예외를 낸다. 테스트로 옮겨 원인을 찾는다(`GameSessionTests.CoreException_AbortsTheMatch_AndLogsAReplayThatReproducesIt` 참고).
 - 통합 테스트(`ServerFactory`)는 경고 이상만 로그에 남긴다. 거절 테스트의 경고 몇 줄은 정상이다.
 

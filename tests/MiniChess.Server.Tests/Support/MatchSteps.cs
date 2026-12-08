@@ -7,7 +7,7 @@ using MiniChess.Protocol;
 
 namespace MiniChess.Server.Tests.Support;
 
-/// <summary>WebSocket 으로 경기를 진행하는 공용 단계: 빠른 대전으로 짝짓기, 배치, 덫 놓기, 받은 상태 읽기.</summary>
+/// <summary>WebSocket 으로 경기를 진행하는 공용 단계: 빠른 대전으로 짝짓기와 인게임 입장, 배치, 덫 놓기, 받은 상태 읽기.</summary>
 public static class MatchSteps
 {
     private static readonly string[] Lineup = { ChemistPiece.PieceId, ArcherPiece.PieceId, GardenerPiece.PieceId, ScythePiece.PieceId };
@@ -17,18 +17,40 @@ public static class MatchSteps
         return new JoinMatchMessage { ProtocolVersion = ProtocolInfo.Version, ConfigHash = OnlineMatch.ConfigHash(), Mode = mode, RoomCode = roomCode };
     }
 
-    /// <summary>두 클라이언트를 로비에 붙여 빠른 대전으로 경기를 시작한다(팀은 서버가 정한다).</summary>
+    public static EnterGameMessage Enter(string sessionId, string token)
+    {
+        return new EnterGameMessage
+        {
+            ProtocolVersion = ProtocolInfo.Version, ConfigHash = OnlineMatch.ConfigHash(), SessionId = sessionId, SessionToken = token,
+        };
+    }
+
+    /// <summary>
+    /// 두 클라이언트를 로비에 붙여 빠른 대전으로 짝짓고, 배정받은 경기에 인게임 연결로 들어가 경기를 시작한다(팀은 서버가 정한다).
+    /// 돌려주는 A, B 는 인게임 연결이다.
+    /// </summary>
     public static async Task<(TestClient A, TestClient B, JsonElement AStart, JsonElement BStart)> StartMatchAsync(WebApplicationFactory<Program> server)
     {
-        TestClient a = await TestClient.ConnectAsync(server);
-        TestClient b = await TestClient.ConnectAsync(server);
-        await a.SendAsync(Join());
-        await b.SendAsync(Join());
+        await using TestClient lobbyA = await TestClient.ConnectAsync(server);
+        await using TestClient lobbyB = await TestClient.ConnectAsync(server);
+        await lobbyA.SendAsync(Join());
+        await lobbyB.SendAsync(Join());
+        TestClient a = await EnterAssignedGameAsync(server, lobbyA);
+        TestClient b = await EnterAssignedGameAsync(server, lobbyB);
 
         JsonElement aStart = await a.NextAsync("MatchStarted");
         JsonElement bStart = await b.NextAsync("MatchStarted");
         Assert.NotEqual(aStart.GetProperty("YourTeam").GetString(), bStart.GetProperty("YourTeam").GetString());
         return (a, b, aStart, bStart);
+    }
+
+    /// <summary>로비 연결로 받은 경기 배정의 세션에 인게임 연결로 들어간다. 돌려주는 인게임 연결은 부른 쪽이 닫는다.</summary>
+    public static async Task<TestClient> EnterAssignedGameAsync(WebApplicationFactory<Program> server, TestClient lobby)
+    {
+        JsonElement assigned = await lobby.NextAsync("GameAssigned");
+        TestClient game = await TestClient.ConnectAsync(server, ProtocolInfo.GamePath);
+        await game.SendAsync(Enter(assigned.GetProperty("SessionId").GetString()!, assigned.GetProperty("SessionToken").GetString()!));
+        return game;
     }
 
     /// <summary>빠른 대전에 참가하고 대기자가 될 때까지 기다린다(참가 뒤에 보낸 Ping 의 응답이 오면 참가가 처리된 것이다).</summary>
