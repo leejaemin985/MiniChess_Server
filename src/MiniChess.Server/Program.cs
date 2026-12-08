@@ -1,6 +1,7 @@
+using System.Net;
+using System.Net.WebSockets;
 using MiniChess.Protocol;
 using MiniChess.Server;
-using MiniChess.Server.Connections;
 using MiniChess.Server.Entry;
 using MiniChess.Server.Game;
 using MiniChess.Server.Matches;
@@ -25,6 +26,7 @@ builder.Services.AddSingleton<GameHost>();
 builder.Services.AddSingleton<Matchmaker>();
 builder.Services.AddSingleton<Lobby>();
 builder.Services.AddSingleton<GameEntry>();
+builder.Services.AddSingleton<ClientEntry>();
 
 WebApplication app = builder.Build();
 app.UseWebSockets();
@@ -41,18 +43,18 @@ app.Lifetime.ApplicationStopping.Register(() =>
 
 app.MapGet("/", () => "MiniChess server");
 
-// 클라이언트 접속 지점. 메시지 형식은 MiniChess.Protocol.ProtocolJson 참고.
+// 클라이언트 접속 지점(WebSocket). 메시지 형식은 MiniChess.Protocol.ProtocolJson 참고. 연결 하나의 처리는 ClientEntry 가 맡는다.
 // 로비 연결: 참가(JoinMatch)와 짝짓기. 짝지어지면 경기 배정(GameAssigned)을 보내고 닫는다.
-MapClientSocket("/ws", (services, connection, cancellation) => services.GetRequiredService<Lobby>().RunAsync(connection, cancellation));
+MapClientSocket("/ws", (entry, socket, address, cancellation) => entry.RunLobbyAsync(socket, address, cancellation));
 // 인게임 연결: 배정받은 세션 Id 와 좌석 토큰으로 입장(EnterGame)해 경기를 한다. 경로는 로비 주소에 대한 상대 경로(ProtocolInfo.GamePath).
-MapClientSocket("/" + ProtocolInfo.GamePath, (services, connection, cancellation) => services.GetRequiredService<GameEntry>().RunAsync(connection, cancellation));
+MapClientSocket("/" + ProtocolInfo.GamePath, (entry, socket, address, cancellation) => entry.RunGameAsync(socket, address, cancellation));
 
 app.Run();
 
-// WebSocket 을 받아 연결(PlayerConnection)로 감싸고 run 에 넘긴다. 끝나면 보내기 큐에 남은 메시지를 다 보낸다.
-void MapClientSocket(string path, Func<IServiceProvider, PlayerConnection, CancellationToken, Task> run)
+// WebSocket 요청만 받아 run 에 넘긴다(보낸 쪽 주소와 함께).
+void MapClientSocket(string path, Func<ClientEntry, WebSocket, IPAddress?, CancellationToken, Task> run)
 {
-    app.Map(path, async (HttpContext context, ServerOptions options, ILogger<PlayerConnection> connectionLogger) =>
+    app.Map(path, async (HttpContext context, ClientEntry entry) =>
     {
         if (!context.WebSockets.IsWebSocketRequest)
         {
@@ -60,10 +62,8 @@ void MapClientSocket(string path, Func<IServiceProvider, PlayerConnection, Cance
             return;
         }
 
-        using var socket = await context.WebSockets.AcceptWebSocketAsync();
-        var connection = new PlayerConnection(socket, connectionLogger, options);
-        await run(context.RequestServices, connection, context.RequestAborted);
-        await connection.FlushAsync();
+        using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
+        await run(entry, socket, context.Connection.RemoteIpAddress, context.RequestAborted);
     });
 }
 

@@ -1,52 +1,32 @@
 using MiniChess.Protocol;
 using MiniChess.Server.Connections;
-using MiniChess.Server.Entry;
 
 namespace MiniChess.Server.Matches;
 
 /// <summary>
-/// 로비 연결(/ws) 하나의 수명: 첫 메시지 JoinMatch 검사(버전, 설정 지문) → 짝짓기(Matchmaker.Join) → 짝을 기다리며 Ping 에 답함
+/// 로비 연결(/ws) 하나의 수명(첫 메시지 JoinMatch 검사를 마친 뒤): 짝짓기(Matchmaker.Join) → 짝을 기다리며 Ping 에 답함
 /// → 경기가 배정되면 Matchmaker 가 GameAssignedMessage 를 보내고 연결을 닫는다. 경기는 클라이언트가 인게임 연결(/game)로 따로 들어가서 한다.
 /// 연결 처리 중 어떤 예외가 나도 기다리던 방에서 나가는 처리는 반드시 한다.
 /// </summary>
 public sealed class Lobby
 {
     private readonly Matchmaker _matchmaker;
-    private readonly ServerOptions _options;
     private readonly ILogger<Lobby> _logger;
 
-    public Lobby(Matchmaker matchmaker, ServerOptions options, ILogger<Lobby> logger)
+    public Lobby(Matchmaker matchmaker, ILogger<Lobby> logger)
     {
         _matchmaker = matchmaker;
-        _options = options;
         _logger = logger;
     }
 
-    public async Task RunAsync(PlayerConnection connection, CancellationToken cancellationToken)
+    public async Task RunAsync(PlayerConnection connection, JoinMatchMessage join, CancellationToken cancellationToken)
     {
-        string? first = await connection.ReceiveAsync(cancellationToken);
-        if (first == null)
-            return;
-
-        if (ProtocolJson.DecodeClient(first) is not JoinMatchMessage join)
-        {
-            EntryCheck.Reject(connection, $"첫 메시지는 JoinMatch(ProtocolVersion={ProtocolInfo.Version})여야 합니다. 클라이언트를 업데이트하세요.", _logger);
-            return;
-        }
-
-        string? rejection = EntryCheck.Check(join.ProtocolVersion, join.ConfigHash, _options);
-        if (rejection != null)
-        {
-            EntryCheck.Reject(connection, rejection, _logger);
-            return;
-        }
-
         try
         {
-            rejection = _matchmaker.Join(connection, join.Mode, join.RoomCode);
+            string? rejection = _matchmaker.Join(connection, join.Mode, join.RoomCode);
             if (rejection != null)
             {
-                EntryCheck.Reject(connection, rejection, _logger);
+                connection.Reject(rejection);
                 return;
             }
 

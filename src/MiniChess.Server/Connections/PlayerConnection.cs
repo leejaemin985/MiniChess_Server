@@ -120,6 +120,14 @@ public sealed class PlayerConnection : IGameClient
             Abort("send queue full");
     }
 
+    /// <summary>거절: 이유를 오류로 보내고 닫는다(클라이언트는 닫힐 때 이 이유를 띄운다).</summary>
+    public void Reject(string reason)
+    {
+        _logger.LogWarning("[{Connection}] rejected: {Reason}", Id, reason);
+        Send(new ErrorMessage { Message = reason });
+        Close("rejected");
+    }
+
     /// <summary>앞서 넣은 메시지를 모두 보낸 뒤 닫는다.</summary>
     public void Close(string reason)
     {

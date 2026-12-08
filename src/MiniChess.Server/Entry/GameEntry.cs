@@ -5,45 +5,26 @@ using MiniChess.Server.Game;
 namespace MiniChess.Server.Entry;
 
 /// <summary>
-/// 인게임 연결(/game) 하나의 수명: 첫 메시지 EnterGame 검사(버전, 설정 지문) → 세션 Id 와 좌석 토큰으로 입장(GameHost.Enter)
+/// 인게임 연결(/game) 하나의 수명(첫 메시지 EnterGame 검사를 마친 뒤): 세션 Id 와 좌석 토큰으로 입장(GameHost.Enter)
 /// → 메시지 루프(Ping, 명령) → 끊기면 좌석에서 나간다. 처리 중 어떤 예외가 나도 좌석에서 나가는 처리는 반드시 한다.
 /// </summary>
 public sealed class GameEntry
 {
     private readonly GameHost _games;
-    private readonly ServerOptions _options;
     private readonly ILogger<GameEntry> _logger;
 
-    public GameEntry(GameHost games, ServerOptions options, ILogger<GameEntry> logger)
+    public GameEntry(GameHost games, ILogger<GameEntry> logger)
     {
         _games = games;
-        _options = options;
         _logger = logger;
     }
 
-    public async Task RunAsync(PlayerConnection connection, CancellationToken cancellationToken)
+    public async Task RunAsync(PlayerConnection connection, EnterGameMessage enter, CancellationToken cancellationToken)
     {
-        string? first = await connection.ReceiveAsync(cancellationToken);
-        if (first == null)
-            return;
-
-        if (ProtocolJson.DecodeClient(first) is not EnterGameMessage enter)
-        {
-            EntryCheck.Reject(connection, "첫 메시지는 EnterGame 이어야 합니다. 클라이언트를 업데이트하세요.", _logger);
-            return;
-        }
-
-        string? rejection = EntryCheck.Check(enter.ProtocolVersion, enter.ConfigHash, _options);
-        if (rejection != null)
-        {
-            EntryCheck.Reject(connection, rejection, _logger);
-            return;
-        }
-
         EnterResult result = _games.Enter(enter.SessionId, enter.SessionToken, connection);
         if (!result.IsEntered)
         {
-            EntryCheck.Reject(connection, result.Rejection, _logger);
+            connection.Reject(result.Rejection);
             return;
         }
 
