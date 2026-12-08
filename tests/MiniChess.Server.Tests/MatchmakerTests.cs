@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using MiniChess.Core.Common;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server.Game;
 using MiniChess.Server.Matches;
 using MiniChess.Server.Tests.Support;
@@ -62,7 +63,7 @@ public class MatchmakerTests
         Assert.Equal(host.Last<GameAssignedMessage>().SessionId, guest.Last<GameAssignedMessage>().SessionId);
         Assert.Empty(quick.Received);
         Assert.Equal(1, _matchmaker.RoomCount);
-        Assert.Contains("방을 찾을 수 없", _matchmaker.Join(new FakeClient("late"), MatchMode.JoinRoom, code));
+        Assert.Equal(ConnectionErrors.RoomNotFound, _matchmaker.Join(new FakeClient("late"), MatchMode.JoinRoom, code)?.Code);
     }
 
     // 세션 수가 다 차면 새로 온 쪽만 거절하고, 먼저 기다리던 사람은 닫지 않고 방에 그대로 둔다.
@@ -73,7 +74,7 @@ public class MatchmakerTests
         var waiter = new FakeClient("waiter");
         full.Join(waiter, MatchMode.Quick, null);
 
-        Assert.Contains("가득", full.Join(new FakeClient("newcomer"), MatchMode.Quick, null));
+        Assert.Equal(ConnectionErrors.ServerFull, full.Join(new FakeClient("newcomer"), MatchMode.Quick, null)?.Code);
 
         Assert.Null(waiter.ClosedWith);
         Assert.Empty(waiter.Received);
@@ -99,7 +100,7 @@ public class MatchmakerTests
         var next = new FakeClient("next");
         _matchmaker.Join(next, MatchMode.Quick, null);
         Assert.Empty(next.Received);
-        Assert.Contains("방을 찾을 수 없", _matchmaker.Join(new FakeClient("guest"), MatchMode.JoinRoom, code));
+        Assert.Equal(ConnectionErrors.RoomNotFound, _matchmaker.Join(new FakeClient("guest"), MatchMode.JoinRoom, code)?.Code);
     }
 
     // 서버를 끄면 기다리던 사람들에게 서버 점검을 알리고 닫는다. 그 뒤의 참가는 거절한다.
@@ -115,12 +116,12 @@ public class MatchmakerTests
 
         foreach (FakeClient client in new[] { waiter, host })
         {
-            Assert.Contains("점검", client.Last<ErrorMessage>().Message);
+            Assert.Equal(ConnectionErrors.Maintenance, client.Last<ErrorMessage>().Code);
             Assert.NotNull(client.ClosedWith);
         }
 
         Assert.Equal(0, _matchmaker.RoomCount);
-        Assert.Contains("점검", _matchmaker.Join(new FakeClient("late"), MatchMode.Quick, null));
+        Assert.Equal(ConnectionErrors.Maintenance, _matchmaker.Join(new FakeClient("late"), MatchMode.Quick, null)?.Code);
     }
 
     /// <summary>client 가 배정받은 토큰으로 들어간 좌석의 팀.</summary>
@@ -128,7 +129,7 @@ public class MatchmakerTests
     {
         GameAssignedMessage assigned = client.Last<GameAssignedMessage>();
         EnterResult entered = _games.Enter(assigned.SessionId, assigned.SessionToken, new FakeClient($"{client.Id}-game"));
-        Assert.True(entered.IsEntered, entered.Rejection);
+        Assert.True(entered.IsEntered, entered.Rejection?.Detail);
         return entered.Seat.Team;
     }
 }

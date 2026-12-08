@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server.Game;
 
 namespace MiniChess.Server.Connections;
@@ -123,11 +124,14 @@ public sealed class PlayerConnection : IGameClient
             Abort("send queue full");
     }
 
-    /// <summary>거절: 이유를 오류로 보내고 닫는다(클라이언트는 닫힐 때 이 이유를 띄운다).</summary>
-    public void Reject(string reason)
+    /// <summary>거절: 연결 오류 코드를 보내고 닫는다(클라이언트는 닫힐 때 이 이유를 띄운다). 설명은 로그에만 남긴다.</summary>
+    public void Reject(Refusal refusal)
     {
-        _logger.LogWarning("[{Connection}] rejected: {Reason}", Id, reason);
-        Send(new ErrorMessage { Message = reason });
+        if (!ConnectionErrors.ClosesConnection(refusal.Code))
+            throw new ArgumentException($"{refusal.Code} 는 연결을 닫는 오류가 아니다", nameof(refusal));
+
+        _logger.LogWarning("[{Connection}] rejected: {Code} ({Detail})", Id, refusal.Code, refusal.Detail);
+        Send(new ErrorMessage { Code = refusal.Code });
         Close("rejected");
     }
 

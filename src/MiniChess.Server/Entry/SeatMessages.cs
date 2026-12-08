@@ -1,4 +1,5 @@
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server.Connections;
 using MiniChess.Server.Game;
 
@@ -19,10 +20,10 @@ public static class SeatMessages
                 break;
             case null:
                 logger.LogWarning("[{Connection}] could not decode message", connection.Id);
-                connection.Send(new ErrorMessage { Message = "해석할 수 없는 메시지입니다" });
+                connection.Send(new ErrorMessage { Code = ConnectionErrors.InvalidMessage });
                 break;
             default:
-                connection.Send(new ErrorMessage { Message = "지금 받을 수 없는 메시지입니다" });
+                connection.Send(new ErrorMessage { Code = ConnectionErrors.InvalidMessage });
                 break;
         }
     }

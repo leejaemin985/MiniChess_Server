@@ -3,14 +3,25 @@ using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server;
 using MiniChess.Server.Connections;
+using MiniChess.Server.Game;
 
 namespace MiniChess.Server.Tests;
 
 /// <summary>연결 하나의 보내기 큐: 닫기 전에 넣은 메시지는 모두 나가고, 닫은 뒤의 Send 는 연결을 끊지 않는다.</summary>
 public class PlayerConnectionTests
 {
+    // 거절(보내고 닫기)에는 연결을 닫는 오류만 쓴다. 연결을 그대로 두는 오류(InvalidMessage)로 닫으면 정의와 동작이 어긋난다.
+    [Fact]
+    public void Reject_RefusesAnErrorThatKeepsTheConnection()
+    {
+        var connection = new PlayerConnection(new SlowSocket(TimeSpan.Zero), NullLogger<PlayerConnection>.Instance, new ServerOptions());
+
+        Assert.Throws<ArgumentException>(() => connection.Reject(new Refusal(ConnectionErrors.InvalidMessage, "test")));
+    }
+
     // 경기 종료(Close) 직후 상대 Ping 의 응답(Send)이 오면, 앞서 넣은 경기 종료 메시지를 보내기 전에 연결을 끊으면 안 된다.
     [Fact]
     public async Task SendAfterClose_IsDropped_AndQueuedMessagesStillGoOut()
@@ -18,14 +29,14 @@ public class PlayerConnectionTests
         var socket = new SlowSocket(TimeSpan.FromMilliseconds(100));
         var connection = new PlayerConnection(socket, NullLogger<PlayerConnection>.Instance, new ServerOptions());
 
-        connection.Send(new ErrorMessage { Message = "game ended" });
+        connection.Send(new ErrorMessage { Code = "MatchAborted" });
         connection.Close("game over");
         connection.Send(new PongMessage());
         await connection.FlushAsync();
 
         Assert.False(socket.Aborted);
         Assert.Single(socket.Sent);
-        Assert.Contains("game ended", socket.Sent[0]);
+        Assert.Contains("MatchAborted", socket.Sent[0]);
         Assert.Equal("game over", socket.ClosedWith);
     }
 

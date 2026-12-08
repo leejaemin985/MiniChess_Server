@@ -69,7 +69,7 @@ public sealed class GameHost
     public EnterResult Enter(string? sessionId, string? token, IGameClient client)
     {
         if (sessionId == null || !_sessions.TryGetValue(sessionId, out GameSession? session))
-            return EnterResult.Rejected("경기를 찾을 수 없습니다");
+            return EnterResult.Denied("unknown session");
 
         return session.Enter(token, client);
     }

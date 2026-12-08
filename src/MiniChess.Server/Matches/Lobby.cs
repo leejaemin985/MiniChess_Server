@@ -1,5 +1,8 @@
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
+using MiniChess.Protocol.Requests;
 using MiniChess.Server.Connections;
+using MiniChess.Server.Game;
 
 namespace MiniChess.Server.Matches;
 
@@ -23,7 +26,7 @@ public sealed class Lobby
     {
         try
         {
-            string? rejection = _matchmaker.Join(connection, join.Mode, join.RoomCode);
+            Refusal? rejection = _matchmaker.Join(connection, join.Mode, join.RoomCode);
             if (rejection != null)
             {
                 connection.Reject(rejection);
@@ -44,7 +47,7 @@ public sealed class Lobby
         }
     }
 
-    /// <summary>짝을 기다리는 동안 온 메시지: Ping 에만 답한다. 경기 명령은 인게임 연결로 보내야 한다.</summary>
+    /// <summary>짝을 기다리는 동안 온 메시지: Ping 에만 답한다. 경기 명령은 인게임 연결로 보내야 하므로 요청 실패(NotReady)로 답한다.</summary>
     private void HandleWhileWaiting(PlayerConnection connection, ClientMessage? message)
     {
         switch (message)
@@ -52,15 +55,15 @@ public sealed class Lobby
             case PingMessage:
                 connection.Send(new PongMessage());
                 break;
-            case CommandMessage:
-                connection.Send(new ErrorMessage { Message = "아직 상대를 기다리는 중입니다" });
+            case CommandMessage command:
+                connection.Send(new CommandResultMessage { RequestId = command.RequestId, Success = false, Reason = RequestFailures.NotReady });
                 break;
             case null:
                 _logger.LogWarning("[{Connection}] could not decode message", connection.Id);
-                connection.Send(new ErrorMessage { Message = "해석할 수 없는 메시지입니다" });
+                connection.Send(new ErrorMessage { Code = ConnectionErrors.InvalidMessage });
                 break;
             default:
-                connection.Send(new ErrorMessage { Message = "지금 받을 수 없는 메시지입니다" });
+                connection.Send(new ErrorMessage { Code = ConnectionErrors.InvalidMessage });
                 break;
         }
     }

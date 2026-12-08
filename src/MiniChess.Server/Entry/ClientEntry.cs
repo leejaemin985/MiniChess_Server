@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.WebSockets;
 using MiniChess.Protocol;
 using MiniChess.Server.Connections;
+using MiniChess.Server.Game;
 using MiniChess.Server.Matches;
 
 namespace MiniChess.Server.Entry;
@@ -40,7 +41,7 @@ public sealed class ClientEntry
         where T : ClientMessage
     {
         var connection = new PlayerConnection(socket, _connectionLogger, _options);
-        string? refusal = _connections.TryAdd(connection, address);
+        Refusal? refusal = _connections.TryAdd(connection, address);
         if (refusal != null)
         {
             connection.Reject(refusal);

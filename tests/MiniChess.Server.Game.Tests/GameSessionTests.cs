@@ -7,6 +7,8 @@ using MiniChess.Core.Skills.Areas;
 using MiniChess.Core.Skills.Targeting;
 using MiniChess.Core.Snapshots;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
+using MiniChess.Protocol.Requests;
 using MiniChess.Server.Game.Tests.Support;
 
 namespace MiniChess.Server.Game.Tests;
@@ -43,15 +45,23 @@ public class GameSessionTests
     {
         var session = new TestSession();
 
-        Assert.Contains("찾을 수 없", session.Host.Enter("unknown", session.Ticket.Player1Token, session.P1).Rejection);
-        Assert.Contains("권한", session.Host.Enter(session.Ticket.SessionId, "wrong", session.P1).Rejection);
-        Assert.Contains("권한", session.Host.Enter(session.Ticket.SessionId, null, session.P1).Rejection);
-        Assert.Contains("권한", session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token + "x", session.P1).Rejection);
+        Assert.Equal("unknown session", Denied(session.Host.Enter("unknown", session.Ticket.Player1Token, session.P1)));
+        Assert.Equal("wrong token", Denied(session.Host.Enter(session.Ticket.SessionId, "wrong", session.P1)));
+        Assert.Equal("wrong token", Denied(session.Host.Enter(session.Ticket.SessionId, null, session.P1)));
+        Assert.Equal("wrong token", Denied(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token + "x", session.P1)));
 
         session.Enter(Team.Player1, session.P1);
-        Assert.Contains("이미 입장", session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token, new FakeClient("other")).Rejection);
+        Assert.Equal("seat taken", Denied(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token, new FakeClient("other"))));
     }
 
+    /// <summary>입장 거절(EntryDenied)인지 확인하고 로그용 설명을 돌려준다.</summary>
+    private static string Denied(EnterResult result)
+    {
+        Assert.Equal(ConnectionErrors.EntryDenied, result.Rejection?.Code);
+        return result.Rejection!.Detail;
+    }
+
+    // 상대가 입장하기 전에 보낸 명령은 연결 오류가 아니라 그 요청의 실패(NotReady)로 답한다.
     [Fact]
     public async Task Command_BeforeTheOpponentEnters_IsRejected()
     {
@@ -60,7 +70,8 @@ public class GameSessionTests
 
         await seat.HandleAsync(new EndTurnMessage { RequestId = 1 });
 
-        Assert.IsType<ErrorMessage>(Assert.Single(session.P1.Received));
+        CommandResultMessage result = Assert.IsType<CommandResultMessage>(Assert.Single(session.P1.Received));
+        Assert.Equal((1, false, RequestFailures.NotReady), (result.RequestId, result.Success, result.Reason));
     }
 
     // 입장 시간 안에 두 좌석이 다 차지 않으면 경기를 시작하지 않고 취소한다. 남은 토큰으로는 더 들어올 수 없다.
@@ -72,7 +83,7 @@ public class GameSessionTests
 
         session.Time.Advance(session.Options.EnterTimeout);
 
-        Assert.Contains("취소", session.P1.Last<ErrorMessage>().Message);
+        Assert.Equal(ConnectionErrors.MatchCancelled, session.P1.Last<ErrorMessage>().Code);
         Assert.NotNull(session.P1.ClosedWith);
         Assert.Equal(0, session.Host.Count);
         Assert.False(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player2Token, session.P2).IsEntered);
@@ -88,7 +99,7 @@ public class GameSessionTests
 
         await seat.HandleAsync(TestSession.Placement(OnlineMatch.Create(0).GetSnapshot(Team.Player1), Team.Player1, requestId: 1));
 
-        Assert.Equal(CommandOutcome.GameOver, session.P1.Last<CommandResultMessage>().Reason);
+        Assert.Equal(RequestFailures.GameOver, session.P1.Last<CommandResultMessage>().Reason);
         Assert.Empty(session.P1.Received.OfType<StateUpdateMessage>());
     }
 
@@ -152,6 +163,7 @@ public class GameSessionTests
         foreach (FakeClient client in session.Clients)
         {
             Assert.Equal(GameEndReason.Aborted, client.Events<GameEndedEvent>().Single().Reason);
+            AssertAbortedByError(client);
             Assert.NotNull(client.ClosedWith);
         }
 
@@ -262,18 +274,26 @@ public class GameSessionTests
             Targets = new List<Position> { InFrontOfTheSpawnZone(chemist.Position!.Value, active) },
         });
 
-        Assert.Equal(CommandOutcome.ServerError, client.Last<CommandResultMessage>().Reason);
+        Assert.Equal(RequestFailures.GameOver, client.Last<CommandResultMessage>().Reason);
         foreach (FakeClient each in session.Clients)
         {
             GameEndedEvent ended = each.Events<GameEndedEvent>().Single();
             Assert.Equal(GameEndReason.Aborted, ended.Reason);
             Assert.Null(ended.Winner);
+            AssertAbortedByError(each);
         }
 
         const string marker = "replay=";
         string replay = session.Logs.Messages.Where(message => message.Contains(marker)).Select(message => message[(message.IndexOf(marker) + marker.Length)..]).Single();
         var thrown = Assert.Throws<InvalidOperationException>(() => MatchRecord.Replay(replay, GameWithExplodingTrap));
         Assert.Equal("boom", thrown.Message);
+    }
+
+    /// <summary>무효 처리 종료 이벤트 뒤에 그 이유(서버 오류)가 마지막 메시지로 한 번 왔는지. Aborted 만으로는 서버 오류인지 점검인지 알 수 없다.</summary>
+    private static void AssertAbortedByError(FakeClient client)
+    {
+        Assert.Equal(ConnectionErrors.MatchAborted, Assert.IsType<ErrorMessage>(client.Received[^1]).Code);
+        Assert.Single(client.Received.OfType<ErrorMessage>());
     }
 
     private sealed class ExplodingEffect : SkillEffect

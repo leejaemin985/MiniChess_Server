@@ -73,7 +73,7 @@ internal sealed class TestSession
     public GameSeat Enter(Team team, FakeClient client)
     {
         EnterResult result = Host.Enter(Ticket.SessionId, Ticket.TokenOf(team), client);
-        Assert.True(result.IsEntered, result.Rejection);
+        Assert.True(result.IsEntered, result.Rejection?.Detail);
         return result.Seat;
     }
 

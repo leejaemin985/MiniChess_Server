@@ -1,5 +1,6 @@
 using MiniChess.Core.Common;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server.Game;
 
 namespace MiniChess.Server.Matches;
@@ -15,10 +16,6 @@ namespace MiniChess.Server.Matches;
 /// </summary>
 public sealed class Matchmaker
 {
-    private const string FullNotice = "서버가 가득 찼습니다. 잠시 후 다시 시도하세요.";
-    private const string ShutdownNotice = "서버 점검 중입니다. 잠시 후 다시 접속하세요.";
-    private const string WaitCancelledNotice = "서버 점검으로 대기가 취소되었습니다";
-
     private readonly object _gate = new();
     private readonly RoomRegistry _rooms = new();
     private readonly GameHost _games;
@@ -49,12 +46,12 @@ public sealed class Matchmaker
     /// 참가 방식대로 방을 찾거나 만든다. 방이 차면 경기를 배정한다. 참가할 수 없으면 거절 사유를 돌려준다(방에 넣지 않는다).
     /// roomCode 는 방 참가(JoinRoom)일 때만 쓴다(대소문자 무시).
     /// </summary>
-    public string? Join(IGameClient client, MatchMode mode, string? roomCode)
+    public Refusal? Join(IGameClient client, MatchMode mode, string? roomCode)
     {
         lock (_gate)
         {
             if (_stopping)
-                return ShutdownNotice;
+                return new Refusal(ConnectionErrors.Maintenance, "server stopping");
 
             switch (mode)
             {
@@ -78,12 +75,12 @@ public sealed class Matchmaker
                 case MatchMode.JoinRoom:
                     Room? friend = _rooms.FindByCode(RoomCodes.Normalize(roomCode));
                     if (friend == null || friend.IsFull)
-                        return "방을 찾을 수 없습니다. 코드를 확인하세요.";
+                        return new Refusal(ConnectionErrors.RoomNotFound, "no open room for the code");
 
                     return Enter(friend, client);
 
                 default:
-                    return "알 수 없는 참가 방식입니다. 클라이언트를 업데이트하세요.";
+                    return new Refusal(ConnectionErrors.UpdateRequired, $"unknown match mode {mode}");
             }
         }
     }
@@ -118,7 +115,7 @@ public sealed class Matchmaker
                 _rooms.Remove(room);
                 foreach (IGameClient member in room.Members)
                 {
-                    member.Send(new ErrorMessage { Message = WaitCancelledNotice });
+                    member.Send(new ErrorMessage { Code = ConnectionErrors.Maintenance });
                     member.Close("server shutdown");
                     waiting++;
                 }
@@ -131,7 +128,7 @@ public sealed class Matchmaker
     /// <summary>
     /// client 를 방에 넣고, 방이 차면 경기를 배정한다(_gate 안에서). 세션을 만들 수 없으면(세션 수가 다 참) client 를 넣지 않고 거절 사유를 돌려준다.
     /// </summary>
-    private string? Enter(Room room, IGameClient client)
+    private Refusal? Enter(Room room, IGameClient client)
     {
         if (room.Members.Count + 1 < Room.Capacity)
         {
@@ -143,8 +140,7 @@ public sealed class Matchmaker
         GameSessionTicket? ticket = _games.TryCreate();
         if (ticket == null)
         {
-            _logger.LogWarning("{Client} refused: no room for a new session", client.Id);
-            return FullNotice;
+            return new Refusal(ConnectionErrors.ServerFull, "no room for a new session");
         }
 
         _rooms.Join(room, client);

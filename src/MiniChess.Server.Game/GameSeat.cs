@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using MiniChess.Core.Common;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 
 namespace MiniChess.Server.Game;
 
@@ -27,10 +28,10 @@ public sealed class GameSeat
     public Task LeaveAsync() => _session.LeaveAsync(_client);
 }
 
-/// <summary>입장 결과: 들어갔으면 좌석, 아니면 거절 사유.</summary>
+/// <summary>입장 결과: 들어갔으면 좌석, 아니면 거절(ConnectionErrors.EntryDenied).</summary>
 public sealed class EnterResult
 {
-    private EnterResult(GameSeat? seat, string? rejection)
+    private EnterResult(GameSeat? seat, Refusal? rejection)
     {
         Seat = seat;
         Rejection = rejection;
@@ -38,7 +39,7 @@ public sealed class EnterResult
 
     public GameSeat? Seat { get; }
 
-    public string? Rejection { get; }
+    public Refusal? Rejection { get; }
 
     [MemberNotNullWhen(true, nameof(Seat))]
     [MemberNotNullWhen(false, nameof(Rejection))]
@@ -46,7 +47,7 @@ public sealed class EnterResult
 
     internal static EnterResult Entered(GameSeat seat) => new(seat, null);
 
-    internal static EnterResult Rejected(string reason) => new(null, reason);
+    internal static EnterResult Denied(string detail) => new(null, new Refusal(ConnectionErrors.EntryDenied, detail));
 }
 
 /// <summary>새 세션의 Id 와 좌석별 토큰. 세션을 만든 쪽이 각 플레이어에게 자기 좌석의 토큰만 건넨다. 값은 로그에 남기지 않는다.</summary>

@@ -36,6 +36,7 @@
 | `src/MiniChess.Server.Game/GameHostOptions.cs` | 세션 목록 운영 설정(동시 세션 수) |
 | `src/MiniChess.Server.Game/GameSession.cs` | 경기 하나. 입장, 명령, 시간 초과, 끊김과 재접속, 서버 종료를 잠금으로 하나씩 처리하고 팀마다 시점을 걸러 보낸다 |
 | `src/MiniChess.Server.Game/GameSeat.cs` | 좌석 손잡이(`GameSeat`), 입장 결과, 세션 표(`GameSessionTicket`: 세션 Id 와 좌석별 토큰) |
+| `src/MiniChess.Server.Game/Refusal.cs` | 거절(클라이언트에 보낼 연결 오류 코드와 로그용 설명) |
 | `src/MiniChess.Server.Game/SessionToken.cs` | 좌석 토큰(256비트 난수, 일정 시간 비교) |
 | `src/MiniChess.Server.Game/GameSessionOptions.cs` | 시간 제한(턴, 배치, 입장, 재접속 유예)과 경기 생성. 입장과 재접속 유예는 운영 설정, 턴과 배치는 Protocol 의 확정 값(테스트에서만 바꾼다) |
 | `src/MiniChess.Server.Game/MatchRecord.cs` | 재현 기록(시드 + 상태를 바꾼 일의 순서)과 다시 진행(`Replay`) |
@@ -57,7 +58,7 @@
 5. **경기를 바꾸는 일은 모두 `MatchRecord.Run` 경로로 실행하고 재현 기록에 넣는다.** 서버가 시간 초과로 대신 하는 일(턴 종료, 무작위 배치)도 그 팀의 명령으로 낸다. 그래서 `Replay` 가 서버와 같은 경기를 만든다.
 6. **각 연결에는 자기 팀 시점만 보낸다.** 스냅샷은 `GetSnapshot(team)`, 이벤트는 `GetVisibleEvents(team, events)`. 상대 덫, 포격 조준 칸, 배치 단계의 상대 배치는 빠진다(숨김 규칙은 Core 의 `GameVisibility`, `GameProjection`).
 7. **경기 시드는 클라이언트에 보내지 않는다.** 무작위 배치 난수도 경기 시드와 따로 만든다(배치 결과로 시드를 좁히지 못하게).
-8. **참가와 입장은 버전과 설정이 같을 때만 받는다.** `JoinMatchMessage` 와 `EnterGameMessage` 의 `ProtocolVersion` 과 `ConfigHash` 가 서버와 다르면(`EntryCheck`), 또는 없는 방 코드, 없는 세션, 맞지 않는 토큰이면 이유를 `ErrorMessage` 로 보내고 닫는다.
+8. **참가와 입장은 버전과 설정이 같을 때만 받는다.** `JoinMatchMessage` 와 `EnterGameMessage` 의 `ProtocolVersion` 과 `ConfigHash` 가 서버와 다르면(`EntryCheck`), 또는 없는 방 코드, 없는 세션, 맞지 않는 토큰이면 연결 오류 코드(3장 "실패와 오류")를 보내고 닫는다. 자세한 이유는 서버 로그에만 남긴다.
 
 ## 3. 처리 흐름
 
@@ -65,12 +66,12 @@
 
 ### 연결 하나의 입구 (`ClientEntry`)
 WebSocket 접속 → 연결(`PlayerConnection`)로 감쌈 → 연결 목록에 넣음(`ConnectionRegistry`) → 첫 메시지 검사(`EntryCheck`: 로비는 `JoinMatch`, 인게임은 `EnterGame`, 둘 다 프로토콜 버전과 설정 지문) → 로비(`Lobby`)나 인게임(`GameEntry`)으로 넘김 → 끝나면 보내기 큐에 남은 메시지를 보내고 닫은 뒤 목록에서 뺌.
-- **연결 수 제한**: 전체 연결 수가 `MaxConnections` 에 찼으면 "서버가 가득 찼습니다", 같은 주소(IP)의 연결 수가 `MaxConnectionsPerAddress` 에 찼으면 "같은 곳에서 연결이 너무 많습니다" 를 보내고 닫는다. 같은 공유기 뒤의 여러 명도 같은 주소로 보인다. 주소를 모르는 연결은 전체 수만 센다.
+- **연결 수 제한**: 전체 연결 수가 `MaxConnections` 에 찼으면 `ServerFull`, 같은 주소(IP)의 연결 수가 `MaxConnectionsPerAddress` 에 찼으면 `TooManyConnections` 를 보내고 닫는다. 같은 공유기 뒤의 여러 명도 같은 주소로 보인다. 주소를 모르는 연결은 전체 수만 센다.
 - **첫 메시지 제한 시간**: 접속한 뒤 `HandshakeTimeout` 안에 첫 메시지가 오지 않으면 끊는다. 받기를 멈추면 WebSocket 이 바로 끊기므로 닫기 인사 없이 끊긴다(첫 메시지 뒤의 무응답 제한 `ConnectionTimeout` 도 같다).
 - **리버스 프록시 뒤에 배포할 때**: 모든 연결이 프록시 주소로 보여 주소별 제한이 전체 제한처럼 된다. 그때는 ASP.NET 의 Forwarded Headers 로 원래 클라이언트 주소를 읽게 한다.
 
 ### 로비 연결 하나 (`/ws`, `Lobby.RunAsync`)
-짝짓기(`Matchmaker.Join`) → 기다리며 `Ping` 에 `Pong`(경기 명령은 거절) → 경기가 배정되면 서버가 닫음 → 끊기면 `Matchmaker.Leave`(기다리던 방에서 나감).
+짝짓기(`Matchmaker.Join`) → 기다리며 `Ping` 에 `Pong`(경기 명령은 `NotReady` 로 답함) → 경기가 배정되면 서버가 닫음 → 끊기면 `Matchmaker.Leave`(기다리던 방에서 나감).
 
 ### 짝짓기 (`Matchmaker`, `RoomRegistry`)
 서버 안의 방 목록(`RoomRegistry`)에 짝을 기다리는 방들이 있다. 방마다 종류(`RoomKind`), 친구 대련 방 코드, 들어온 사람(최대 2)이 있다. 모든 처리는 `Matchmaker` 잠금 하나로 차례로 한다.
@@ -78,29 +79,48 @@ WebSocket 접속 → 연결(`PlayerConnection`)로 감쌈 → 연결 목록에 �
 - **친구 대련**: 방 만들기(`CreateRoom`)는 친구 대련 방을 만들어 방 코드를 `RoomCreatedMessage` 로 알려 주고 기다린다. 방 참가(`JoinRoom`)는 그 코드의 방에 들어간다. 없는 코드면 거절한다. 코드는 암호학적 난수로 만들고 형식은 Protocol 의 `RoomCodes` 다.
 - 두 종류는 서로 섞이지 않는다. 방 목록을 보여 주는 기능은 아직 없다.
 - **경기 배정**: 방이 차면 `GameHost.TryCreate` 로 세션을 만들고, 먼저 들어온 사람부터 Player1, Player2 좌석 토큰을 `GameAssignedMessage` 로 보낸 뒤 로비 연결을 닫는다. 방은 목록에서 빠진다(경기가 끝나도 방으로 돌아가지 않는다).
-- **서버가 가득 참**: 세션 수가 `MaxSessions` 에 차서 세션을 만들 수 없으면 새로 온 쪽만 "서버가 가득 찼습니다" 로 거절하고 방에 넣지 않는다. 기다리던 방과 사람은 그대로 남아, 경기 하나가 끝나 자리가 나면 다음 참가자와 짝지어진다.
-- **배정 뒤 들어오지 않음**: 짝지어지는 순간 한쪽이 끊겼거나 인게임 연결을 열지 못하면, 들어온 쪽은 `EnterTimeout` 동안 기다린 뒤 "상대가 입장하지 않아 경기가 취소되었습니다" 를 받는다.
+- **서버가 가득 참**: 세션 수가 `MaxSessions` 에 차서 세션을 만들 수 없으면 새로 온 쪽만 `ServerFull` 로 거절하고 방에 넣지 않는다. 기다리던 방과 사람은 그대로 남아, 경기 하나가 끝나 자리가 나면 다음 참가자와 짝지어진다.
+- **배정 뒤 들어오지 않음**: 짝지어지는 순간 한쪽이 끊겼거나 인게임 연결을 열지 못하면, 들어온 쪽은 `EnterTimeout` 동안 기다린 뒤 `MatchCancelled` 를 받는다.
 
 ### 인게임 연결 하나 (`/game`, `GameEntry.RunAsync`)
 `GameHost.Enter(세션 Id, 토큰)`(맞지 않으면 이유를 보내고 닫음) → 메시지 루프(`SeatMessages`: `Ping` 은 `Pong`, 명령은 좌석으로) → 끊기면 좌석에서 나간다.
 
 ### 세션 하나 (`GameSession`)
 - **단계**: 입장 대기(`WaitingForPlayers`) → 경기 중(`Running`, 배치와 전투) → 끝(`Ended`). 끝나면 앉은 연결을 닫고 `GameHost` 목록에서 빠진다.
-- **입장**: 두 좌석이 모두 들어오면 경기 시작(`MatchStarted`)을 보내고 배치 시간을 잰다. 그 전의 명령은 거절한다. 입장 전에 나가면 좌석만 비고 다시 들어올 수 있다. `EnterTimeout` 안에 다 들어오지 않으면 경기를 시작하지 않고 취소한다(코어 경기는 건드리지 않는다).
+- **입장**: 두 좌석이 모두 들어오면 경기 시작(`MatchStarted`)을 보내고 배치 시간을 잰다. 그 전의 명령에는 `NotReady` 로 답한다. 입장 전에 나가면 좌석만 비고 다시 들어올 수 있다. `EnterTimeout` 안에 다 들어오지 않으면 경기를 시작하지 않고 취소한다(코어 경기는 건드리지 않는다).
 - **명령**(`HandleAsync`): 요청 번호 확인 → `Guard(Apply)` → 바뀐 상태를 양쪽에 보냄(`BroadcastUpdate`) → 보낸 쪽에 결과(`CommandResult`). 상태가 결과보다 먼저 가야 보낸 쪽이 결과를 받을 때 이미 새 상태로 그려져 있다.
 - **요청 번호**: 같은 번호가 다시 오면 실행하지 않고 저장해 둔 결과를 다시 보내고, 더 작은 번호는 무시한다. 좌석에 새 연결이 앉으면(재접속) 1부터 다시 센다.
 - **턴 시간 초과**(`TurnTime`, 기본 `OnlineMatch.TurnTimeSeconds`): 그 팀 대신 턴 종료 명령을 낸다.
 - **배치 시간 초과**(`SetupTime`, 기본 `OnlineMatch.SetupTimeSeconds`): 아직 배치하지 않은 팀 대신 무작위 배치 명령을 낸다(`OnlineMatch.RandomPlacement`).
 - **끊김**(`LeaveAsync`): 재접속 유예(`ReconnectGrace`)가 0(기본)이면 바로, 아니면 유예가 지나도 돌아오지 않을 때 끊김으로 끝낸다. 전투 중이면 남은 쪽 승리, 배치 단계면 승자 없이 끝낸다. 유예 안에 같은 토큰으로 들어오면 그 좌석에 다시 앉히고 그 연결에만 지금 상태(`MatchStarted`)를 보낸다.
 - **경기 종료**: 마지막 상태를 보낸 뒤 앉은 연결을 닫는다. 클라이언트는 받은 상태로 종료를 알고 있으므로 끊김 안내를 띄우지 않는다.
-- **무효 처리**: 명령 처리 중 예외면 종료 이벤트(`GameEndReason.Aborted`)를 보내고 결과는 `ServerError`. 시점을 만들지 못한 경우는 종료 이벤트도 보낼 수 없어 `ErrorMessage` 를 보내고 닫는다.
+- **무효 처리**: 명령이나 시간 초과, 끊김을 처리하다 코어 예외가 나면 종료 이벤트(`GameEndReason.Aborted`)를 보내고(명령이면 결과는 `GameOver`), 세션을 끝낼 때(`EndIfOver`) 그 뒤에 `MatchAborted` 오류를 보낸다. 시점을 만들지 못한 경우는 종료 이벤트도 보낼 수 없어 `MatchAborted` 오류만 보내고 닫는다.
 - **끝난 뒤 도착한 명령**: 닫히는 중인 연결이 늦게 보낸 명령은 경기에 넣지 않고 `GameOver` 결과만 보낸다(취소된 세션의 경기는 시작하지 않은 채 남아 있다).
 
 ### 서버 종료 (`Program.cs` 의 `ApplicationStopping`)
 Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로 한다. 이렇게 하지 않으면 서버가 연결을 끊는 순서대로 먼저 끊긴 쪽이 진다.
-1. `Matchmaker.Shutdown`: 더는 참가를 받지 않고, 방에서 짝을 기다리던 연결(빠른 대전 대기자, 방을 만든 사람)에 "서버 점검으로 대기가 취소되었습니다" 를 보내고 닫는다.
-2. `GameHost.Shutdown`: 더는 세션을 만들지 않고, 남은 세션을 모두 끝낸다(`GameSession.Shutdown`). 경기 중(배치 단계 포함)이면 승자 없는 무효 처리 이벤트(`GameEndReason.Aborted`)를 보낸 뒤 "서버 점검으로 경기가 무효 처리되었습니다" 오류를 보낸다. 클라이언트는 나중에 받은 이 문구를 안내로 띄운다. 입장 대기 중이면 "서버 점검으로 경기가 취소되었습니다" 를 보낸다. 서버 오류가 아니므로 재현 기록은 남기지 않는다.
-3. `ConnectionRegistry.Shutdown`: 더는 연결을 받지 않고, 남은 연결(첫 메시지를 아직 보내지 않은 연결, 경기 배정 뒤 아직 입장하지 않은 연결 등)에 "서버 점검 중입니다" 를 보내고 닫는다. 앞 단계에서 이미 닫은 연결은 이 알림을 버린다.
+1. `Matchmaker.Shutdown`: 더는 참가를 받지 않고, 방에서 짝을 기다리던 연결(빠른 대전 대기자, 방을 만든 사람)에 `Maintenance` 를 보내고 닫는다.
+2. `GameHost.Shutdown`: 더는 세션을 만들지 않고, 남은 세션을 모두 끝낸다(`GameSession.Shutdown`). 경기 중(배치 단계 포함)이면 승자 없는 무효 처리 이벤트(`GameEndReason.Aborted`)를 보낸 뒤 `Maintenance` 를 보낸다. 클라이언트는 이 코드로 서버 오류(`MatchAborted`)와 구분한다. 입장 대기 중이면 `Maintenance` 만 보낸다. 서버 오류가 아니므로 재현 기록은 남기지 않는다.
+3. `ConnectionRegistry.Shutdown`: 더는 연결을 받지 않고, 남은 연결(첫 메시지를 아직 보내지 않은 연결, 경기 배정 뒤 아직 입장하지 않은 연결 등)에 `Maintenance` 를 보내고 닫는다. 앞 단계에서 이미 닫은 연결은 이 알림을 버린다.
+
+### 실패와 오류
+정의는 Protocol 에 두 도메인으로 있고(`Core/README.md`), 서버는 코드만 보낸다. 화면 문구는 클라이언트가 코드로 정하고, 자세한 이유는 서버 로그에만 남긴다.
+- **요청 실패**(`RequestFailures`): 명령(요청 번호가 있는 메시지)에 대한 답은 언제나 `CommandResult` 이고 `Reason` 이 이 코드다. 짝을 기다리는 중(`Lobby`)이나 상대 입장 전(`GameSession`)의 명령은 `NotReady`, 끝난 경기(무효 처리 포함)의 명령은 `GameOver`.
+- **연결 오류**(`ConnectionErrors`): 요청과 상관없는 알림은 `ErrorMessage.Code` 로 보낸다. 거절(`PlayerConnection.Reject`, 보내고 닫기)은 연결을 닫는 코드만 받는다.
+
+| 연결 오류 | 보내는 곳 | 그 뒤 연결 |
+|---|---|---|
+| `UpdateRequired` | `EntryCheck`(첫 메시지 종류, 프로토콜 버전, 설정 지문), `Matchmaker`(모르는 참가 방식) | 닫음 |
+| `ServerFull` | `ConnectionRegistry`(`MaxConnections`), `Matchmaker`(`MaxSessions`) | 닫음 |
+| `TooManyConnections` | `ConnectionRegistry`(`MaxConnectionsPerAddress`) | 닫음 |
+| `Maintenance` | 서버 종료 세 단계 모두, 종료 중에 온 접속과 참가 | 닫음 |
+| `RoomNotFound` | `Matchmaker`(방 참가) | 닫음 |
+| `EntryDenied` | `GameHost.Enter`, `GameSession.Enter`(없는 세션, 끝난 경기, 맞지 않는 토큰, 이미 찬 좌석) | 닫음 |
+| `MatchCancelled` | `GameSession`(`EnterTimeout` 안에 다 들어오지 않음) | 닫음 |
+| `MatchAborted` | `GameSession`(코어 예외로 무효 처리. 종료 이벤트 뒤에 보낸다) | 닫음 |
+| `InvalidMessage` | `Lobby`, `SeatMessages`(해석할 수 없거나 지금 받을 수 없는 메시지) | 그대로 |
+
+새 거절 사유는 맞는 코드를 골라 보낸다. 맞는 코드가 없으면 Core 에 추가하고(프로토콜 버전을 올린다) Unity 의 클라이언트에 문구를 넣는다.
 
 ### 운영 설정 (`appsettings.json` 의 `MiniChess` 절)
 서버 관리자가 바꾸는 값이다. 바꾼 뒤 서버를 다시 켠다. 명령줄(`--MiniChess:GameHost:MaxSessions=200`)이나 환경 변수(`MiniChess__GameHost__MaxSessions=200`)로도 덮어쓸 수 있다.
@@ -129,7 +149,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 ## 4. 로그와 재현
 
-- 한 줄 로그에 접속/끊김, 방 만들기와 들어가기(그때 기다리는 방 수), 경기 배정, 세션 생성과 종료(그때 도는 세션 수), 입장, 명령 결과, 시간 초과, 서버 종료가 남는다. 세션 수가 다 차서 거절하면 경고(`Session refused: ...`), 연결 수가 다 차서 거절하면 경고(`refused: ... connections open`)가 남는다. 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다(좌석 토큰 값은 가려진다).
+- 한 줄 로그에 접속/끊김, 방 만들기와 들어가기(그때 기다리는 방 수), 경기 배정, 세션 생성과 종료(그때 도는 세션 수), 입장, 명령 결과, 시간 초과, 서버 종료가 남는다. 세션 수가 다 차서 거절하면 경고(`Session refused: ...`), 연결을 거절하면 경고(`rejected: {코드} ({이유})`)가 남는다. 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다(좌석 토큰 값은 가려진다).
 - 무효 처리하면 오류 로그에 `seed=... replay={...}` 가 남는다. `replay` 값을 `MatchRecord.Replay(json, GameSessionOptions.CreateGame)`(기본 `OnlineMatch.Create`)에 넣으면 같은 경기를 같은 순서로 다시 진행해 같은 예외를 낸다. 테스트로 옮겨 원인을 찾는다(`GameSessionTests.CoreException_AbortsTheMatch_AndLogsAReplayThatReproducesIt` 참고).
 - 통합 테스트(`ServerFactory`)는 경고 이상만 로그에 남긴다. 거절 테스트의 경고 몇 줄은 정상이다.
 
@@ -155,5 +175,5 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 - 파일을 추가, 삭제, 이름 변경했을 때(1장)
 - 2장의 규칙이 바뀌었을 때(잠금, 계층 의존, 토큰, 예외 처리, 재현 기록, 시점, 참가 검사)
-- 연결이나 세션의 처리 순서, 서버 종료 처리, 운영 설정 항목, 시간 값의 위치가 바뀌었을 때(3장)
+- 연결이나 세션의 처리 순서, 서버 종료 처리, 실패와 오류를 보내는 곳, 운영 설정 항목, 시간 값의 위치가 바뀌었을 때(3장)
 - 로그 형식이나 재현 방법이 바뀌었을 때(4장)

@@ -4,6 +4,8 @@ using Microsoft.Extensions.Hosting;
 using MiniChess.Core.Controller;
 using MiniChess.Core.Snapshots;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
+using MiniChess.Protocol.Requests;
 using MiniChess.Server.Entry;
 using MiniChess.Server.Tests.Support;
 using static MiniChess.Server.Tests.Support.MatchSteps;
@@ -65,7 +67,7 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         await active.SendAsync(new EndTurnMessage { RequestId = 3, TurnNumber = turnNumber });
         JsonElement stale = await active.NextAsync("CommandResult");
         Assert.Equal(3, stale.GetProperty("RequestId").GetInt32());
-        Assert.Equal(CommandOutcome.StaleTurn, stale.GetProperty("Reason").GetString());
+        Assert.Equal(RequestFailures.StaleTurn, stale.GetProperty("Reason").GetString());
 
         // 받은 스냅샷으로 경기를 다시 만들 수 있고, 턴 번호가 서버를 따라간다.
         Assert.False(aStart.TryGetProperty("Seed", out _));
@@ -128,7 +130,7 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         await using var _b = b;
 
         await a.SendRawAsync(malformed);
-        await a.NextAsync("Error");
+        Assert.Equal(ConnectionErrors.InvalidMessage, await a.NextErrorAsync());
 
         await a.SendAsync(Placement(aStart, requestId: 1));
         Assert.True((await a.NextAsync("CommandResult")).GetProperty("Success").GetBoolean());
@@ -193,10 +195,10 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
             JsonElement ended = await player.NextEventAsync("GameEndedEvent");
             Assert.Equal(JsonValueKind.Null, ended.GetProperty("Winner").ValueKind);
             Assert.Equal("Aborted", ended.GetProperty("Reason").GetString());
-            Assert.Contains("점검", (await player.NextAsync("Error")).GetProperty("Message").GetString());
+            Assert.Equal(ConnectionErrors.Maintenance, await player.NextErrorAsync());
         }
 
-        Assert.Contains("점검", (await waiter.NextAsync("Error")).GetProperty("Message").GetString());
-        Assert.Contains("점검", (await silent.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.Maintenance, await waiter.NextErrorAsync());
+        Assert.Equal(ConnectionErrors.Maintenance, await silent.NextErrorAsync());
     }
 }

@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
+using MiniChess.Protocol.Requests;
 using MiniChess.Server.Game;
 using MiniChess.Server.Tests.Support;
 using static MiniChess.Server.Tests.Support.MatchSteps;
@@ -29,7 +31,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
 
         await client.SendAsync(new JoinMatchMessage { ProtocolVersion = ProtocolInfo.Version + 1, ConfigHash = OnlineMatch.ConfigHash() });
 
-        Assert.Contains("버전", (await client.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.UpdateRequired, await client.NextErrorAsync());
     }
 
     [Fact]
@@ -39,7 +41,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
 
         await client.SendAsync(new JoinMatchMessage { ProtocolVersion = ProtocolInfo.Version, ConfigHash = "other build" });
 
-        Assert.Contains("설정", (await client.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.UpdateRequired, await client.NextErrorAsync());
     }
 
     [Fact]
@@ -49,7 +51,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
 
         await client.SendAsync(new PingMessage());
 
-        Assert.Contains("JoinMatch", (await client.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.UpdateRequired, await client.NextErrorAsync());
     }
 
     [Fact]
@@ -61,6 +63,20 @@ public class LobbyTests : IClassFixture<ServerFactory>
         await client.SendAsync(new PingMessage());
 
         await client.NextAsync("Pong");
+    }
+
+    // 짝을 기다리는 중에 보낸 명령은 연결 오류가 아니라 그 요청의 실패(NotReady)로 답한다.
+    [Fact]
+    public async Task Command_WhileWaiting_IsAnsweredAsARequestFailure()
+    {
+        await using TestClient client = await TestClient.ConnectAsync(_server.With());
+        await client.SendAsync(Join());
+
+        await client.SendAsync(new EndTurnMessage { RequestId = 4 });
+
+        JsonElement result = await client.NextAsync("CommandResult");
+        Assert.Equal(4, result.GetProperty("RequestId").GetInt32());
+        Assert.Equal(RequestFailures.NotReady, result.GetProperty("Reason").GetString());
     }
 
     #endregion
@@ -99,7 +115,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
         AssertSameSession(await host.NextAsync("GameAssigned"), await guest.NextAsync("GameAssigned"));
 
         await late.SendAsync(Join(MatchMode.JoinRoom, code));
-        Assert.Contains("방을 찾을 수 없습니다", (await late.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.RoomNotFound, await late.NextErrorAsync());
     }
 
     [Fact]
@@ -109,7 +125,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
 
         await client.SendAsync(Join(MatchMode.JoinRoom, "ZZZZZZ"));
 
-        Assert.Contains("방을 찾을 수 없습니다", (await client.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.RoomNotFound, await client.NextErrorAsync());
     }
 
     // 방을 만든 사람이 나가면 그 코드로 참가할 수 없다(나간 사람과 짝지어지지 않는다).
@@ -124,7 +140,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
 
         await guest.SendAsync(Join(MatchMode.JoinRoom, code));
 
-        await guest.NextAsync("Error");
+        Assert.Equal(ConnectionErrors.RoomNotFound, await guest.NextErrorAsync());
     }
 
     // 빠른 대전 대기자와 방을 만든 사람은 서로 짝지어지지 않는다.
@@ -162,7 +178,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
         await WaitInQuickMatchAsync(waiter);
 
         await late.SendAsync(Join());
-        Assert.Contains("가득", (await late.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.ServerFull, await late.NextErrorAsync());
 
         await a.DisposeAsync();
         await WaitUntilAsync(() => server.Services.GetRequiredService<GameHost>().Count == 0);

@@ -1,5 +1,6 @@
 using System.Net;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server.Game;
 
 namespace MiniChess.Server.Entry;
@@ -11,10 +12,6 @@ namespace MiniChess.Server.Entry;
 /// </summary>
 public sealed class ConnectionRegistry
 {
-    private const string FullNotice = "서버가 가득 찼습니다. 잠시 후 다시 시도하세요.";
-    private const string AddressFullNotice = "같은 곳에서 연결이 너무 많습니다. 잠시 후 다시 시도하세요.";
-    private const string ShutdownNotice = "서버 점검 중입니다. 잠시 후 다시 접속하세요.";
-
     private readonly object _gate = new();
 
     /// <summary>연결 → 주소(모르면 null).</summary>
@@ -47,25 +44,19 @@ public sealed class ConnectionRegistry
     /// 연결을 목록에 넣는다. 전체나 그 주소의 연결 수가 다 찼거나 서버를 끄는 중이면 넣지 않고 거절 사유를 돌려준다.
     /// 넣은 연결은 끝날 때 Remove 로 뺀다.
     /// </summary>
-    public string? TryAdd(IGameClient connection, IPAddress? address)
+    public Refusal? TryAdd(IGameClient connection, IPAddress? address)
     {
         address = Normalize(address);
         lock (_gate)
         {
             if (_stopping)
-                return ShutdownNotice;
+                return new Refusal(ConnectionErrors.Maintenance, "server stopping");
             if (_connections.Count >= _options.MaxConnections)
-            {
-                _logger.LogWarning("[{Connection}] refused: {Count} connections open", connection.Id, _connections.Count);
-                return FullNotice;
-            }
+                return new Refusal(ConnectionErrors.ServerFull, $"{_connections.Count} connections open");
 
             int fromAddress = address != null ? _perAddress.GetValueOrDefault(address) : 0;
             if (address != null && fromAddress >= _options.MaxConnectionsPerAddress)
-            {
-                _logger.LogWarning("[{Connection}] refused: {Count} connections open from {Address}", connection.Id, fromAddress, address);
-                return AddressFullNotice;
-            }
+                return new Refusal(ConnectionErrors.TooManyConnections, $"{fromAddress} connections open from {address}");
 
             _connections.Add(connection, address);
             if (address != null)
@@ -98,7 +89,7 @@ public sealed class ConnectionRegistry
             _stopping = true;
             foreach (IGameClient connection in _connections.Keys)
             {
-                connection.Send(new ErrorMessage { Message = ShutdownNotice });
+                connection.Send(new ErrorMessage { Code = ConnectionErrors.Maintenance });
                 connection.Close("server shutdown");
             }
 

@@ -1,6 +1,7 @@
 using System.Net;
 using Microsoft.Extensions.Logging.Abstractions;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server.Entry;
 using MiniChess.Server.Tests.Support;
 
@@ -21,7 +22,7 @@ public class ConnectionRegistryTests
         Assert.Null(connections.TryAdd(first, Home));
         Assert.Null(connections.TryAdd(new FakeClient("second"), Office));
 
-        Assert.Contains("가득", connections.TryAdd(new FakeClient("third"), null));
+        Assert.Equal(ConnectionErrors.ServerFull, connections.TryAdd(new FakeClient("third"), null)?.Code);
 
         connections.Remove(first);
         Assert.Null(connections.TryAdd(new FakeClient("fourth"), Home));
@@ -37,8 +38,8 @@ public class ConnectionRegistryTests
         connections.TryAdd(first, Home);
         connections.TryAdd(new FakeClient("second"), Home);
 
-        Assert.Contains("같은 곳", connections.TryAdd(new FakeClient("third"), Home));
-        Assert.Contains("같은 곳", connections.TryAdd(new FakeClient("mapped"), Home.MapToIPv6()));
+        Assert.Equal(ConnectionErrors.TooManyConnections, connections.TryAdd(new FakeClient("third"), Home)?.Code);
+        Assert.Equal(ConnectionErrors.TooManyConnections, connections.TryAdd(new FakeClient("mapped"), Home.MapToIPv6())?.Code);
         Assert.Null(connections.TryAdd(new FakeClient("office"), Office));
         Assert.All(Enumerable.Range(0, 3), i => Assert.Null(connections.TryAdd(new FakeClient($"unknown{i}"), null)));
 
@@ -59,10 +60,10 @@ public class ConnectionRegistryTests
 
         Assert.All(clients, client =>
         {
-            Assert.Contains("점검", client.Last<ErrorMessage>().Message);
+            Assert.Equal(ConnectionErrors.Maintenance, client.Last<ErrorMessage>().Code);
             Assert.NotNull(client.ClosedWith);
         });
-        Assert.Contains("점검", connections.TryAdd(new FakeClient("late"), Office));
+        Assert.Equal(ConnectionErrors.Maintenance, connections.TryAdd(new FakeClient("late"), Office)?.Code);
     }
 
     private static ConnectionRegistry Create(Action<ServerOptions>? configure = null)

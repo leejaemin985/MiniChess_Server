@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server.Entry;
 using MiniChess.Server.Tests.Support;
 using static MiniChess.Server.Tests.Support.MatchSteps;
@@ -36,7 +37,7 @@ public class ClientEntryTests : IClassFixture<ServerFactory>
         await host.NextAsync("RoomCreated");
 
         await using TestClient late = await TestClient.ConnectAsync(server);
-        Assert.Contains("가득", (await late.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.ServerFull, await late.NextErrorAsync());
         await late.WaitClosedAsync();
 
         await waiter.DisposeAsync();
@@ -55,7 +56,7 @@ public class ClientEntryTests : IClassFixture<ServerFactory>
 
         await using TestClient second = await TestClient.ConnectAsync(server);
 
-        Assert.Contains("같은 곳", (await second.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.TooManyConnections, await second.NextErrorAsync());
     }
 
     // 첫 메시지를 제한 시간 안에 보내지 않는 연결은 닫는다. 참가를 마친 연결은 이 시간을 넘겨도 닫지 않는다.

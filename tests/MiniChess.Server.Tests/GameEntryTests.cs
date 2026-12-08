@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server.Game;
 using MiniChess.Server.Tests.Support;
 using static MiniChess.Server.Tests.Support.MatchSteps;
@@ -44,7 +45,7 @@ public class GameEntryTests : IClassFixture<ServerFactory>
 
         await client.SendAsync(Enter(ticket.SessionId, "not the token"));
 
-        Assert.Contains("권한", (await client.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.EntryDenied, await client.NextErrorAsync());
     }
 
     [Fact]
@@ -57,7 +58,7 @@ public class GameEntryTests : IClassFixture<ServerFactory>
 
         await client.SendAsync(enter);
 
-        Assert.Contains("버전", (await client.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.UpdateRequired, await client.NextErrorAsync());
     }
 
     [Fact]
@@ -67,7 +68,7 @@ public class GameEntryTests : IClassFixture<ServerFactory>
 
         await client.SendAsync(Join());
 
-        Assert.Contains("EnterGame", (await client.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Equal(ConnectionErrors.UpdateRequired, await client.NextErrorAsync());
     }
 
     private GameSessionTicket NewSession() => _server.Services.GetRequiredService<GameHost>().TryCreate()!;

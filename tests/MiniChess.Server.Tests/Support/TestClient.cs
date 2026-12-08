@@ -83,6 +83,9 @@ public sealed class TestClient : IAsyncDisposable
         }
     }
 
+    /// <summary>가장 먼저 온 연결 오류 메시지의 코드(ConnectionErrors).</summary>
+    public async Task<string?> NextErrorAsync() => (await NextAsync("Error")).GetProperty("Code").GetString();
+
     /// <summary>type 이벤트가 나올 때까지 이벤트를 순서대로 넘기고, 그 이벤트 본문을 돌려준다.</summary>
     public async Task<JsonElement> NextEventAsync(string type)
     {

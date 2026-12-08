@@ -2,6 +2,7 @@ using MiniChess.Core.Common;
 using MiniChess.Core.Events;
 using MiniChess.Core.Snapshots;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server.Game.Tests.Support;
 
 namespace MiniChess.Server.Game.Tests;
@@ -44,11 +45,12 @@ public class GameHostTests
             GameEndedEvent ended = client.Events<GameEndedEvent>().Single();
             Assert.Equal(GameEndReason.Aborted, ended.Reason);
             Assert.Null(ended.Winner);
-            Assert.Contains("점검", Assert.IsType<ErrorMessage>(client.Received[^1]).Message);
+            Assert.Equal(ConnectionErrors.Maintenance, Assert.IsType<ErrorMessage>(client.Received[^1]).Code);
+            Assert.Single(client.Received.OfType<ErrorMessage>());
             Assert.NotNull(client.ClosedWith);
         }
 
-        Assert.Contains("점검", waiting.P1.Last<ErrorMessage>().Message);
+        Assert.Equal(ConnectionErrors.Maintenance, waiting.P1.Last<ErrorMessage>().Code);
         Assert.NotNull(waiting.P1.ClosedWith);
         Assert.Equal(0, battle.Host.Count);
         Assert.Null(battle.Host.TryCreate());

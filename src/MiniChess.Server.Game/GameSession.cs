@@ -4,6 +4,8 @@ using MiniChess.Core.Controller;
 using MiniChess.Core.Events;
 using MiniChess.Core.State;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Connection;
+using MiniChess.Protocol.Requests;
 
 namespace MiniChess.Server.Game;
 
@@ -28,10 +30,10 @@ internal enum GameSessionState
 ///   - 끊김: 재접속 유예(ReconnectGrace)가 0 이면 바로, 아니면 유예가 지나도 돌아오지 않을 때 끊김으로 끝낸다
 ///     (전투 중이면 남은 쪽 승리, 배치 단계면 승자 없음). 유예 안에 같은 토큰으로 들어오면 그 좌석에 다시 앉히고 지금 상태를 보낸다.
 ///   - 턴 시간 초과: 그 팀 대신 턴 종료 명령을 낸다. 배치 시간 초과: 아직 배치하지 않은 팀 대신 무작위 배치 명령을 낸다(OnlineMatch.RandomPlacement).
-///   - 코어 예외: 상태가 처리 도중에 멈췄을 수 있으므로 경기를 무효 처리하고(승자 없음) 양쪽에 알린다.
+///   - 코어 예외: 상태가 처리 도중에 멈췄을 수 있으므로 경기를 무효 처리하고(승자 없음) 양쪽에 종료 이벤트와 이유(ConnectionErrors.MatchAborted)를 알린다.
 ///     경기를 바꾸는 코어 호출은 Guard 안에서, 시점(스냅샷, 이벤트) 만들기는 SendViews 안에서 하며, 둘 다 예외를 무효 처리로 바꾼다.
 ///     로그에 재현 기록(MatchRecord: 시드와 상태를 바꾼 일의 순서)을 남겨 MatchRecord.Replay 로 같은 오류를 다시 일으킬 수 있다.
-///   - 서버 종료(Shutdown): 경기 중이면 승자 없이 무효 처리하고, 입장 대기 중이면 취소한다. 오류가 아니므로 재현 기록은 남기지 않는다.
+///   - 서버 종료(Shutdown): 경기 중이면 승자 없이 무효 처리하고, 입장 대기 중이면 취소한다(이유는 ConnectionErrors.Maintenance). 오류가 아니므로 재현 기록은 남기지 않는다.
 /// 각 연결에는 자기 팀 시점으로 거른 스냅샷/이벤트만 보낸다(상대 덫, 포격 조준 칸, 배치 단계의 상대 배치 등은 빠진다).
 /// 끝나면 연결을 닫고 GameHost 목록에서 빠진다. 보내기는 큐에 넣기만 하므로 잠금을 쥔 채 네트워크를 기다리지 않는다.
 /// 시간은 TimeProvider 로 잰다(테스트는 시간을 직접 넘긴다).
@@ -57,11 +59,6 @@ internal sealed class GameSession
         public int ReconnectRound { get; set; }
     }
 
-    private const string AbortedNotice = "서버 오류로 경기가 무효 처리되었습니다";
-    private const string CancelledNotice = "상대가 입장하지 않아 경기가 취소되었습니다";
-    private const string ShutdownAbortedNotice = "서버 점검으로 경기가 무효 처리되었습니다";
-    private const string ShutdownCancelledNotice = "서버 점검으로 경기가 취소되었습니다";
-
     private readonly GameController _game;
     private readonly Seat[] _seats;
     private readonly SemaphoreSlim _lock = new(1, 1);
@@ -78,6 +75,9 @@ internal sealed class GameSession
 
     /// <summary>시드와 경기 상태를 바꾼 일의 순서. 서버 오류로 무효 처리할 때 로그에 남긴다.</summary>
     private readonly MatchRecord _record;
+
+    /// <summary>서버 오류로 경기를 무효 처리했다(잠금 안에서만 쓴다). 세션을 끝낼 때 종료 이벤트 뒤에 그 이유(MatchAborted)를 알린다.</summary>
+    private bool _abortedByError;
 
     private volatile GameSessionState _state = GameSessionState.WaitingForPlayers;
 
@@ -125,13 +125,13 @@ internal sealed class GameSession
         try
         {
             if (_state == GameSessionState.Ended)
-                return EnterResult.Rejected("이미 끝난 경기입니다");
+                return EnterResult.Denied("session ended");
 
             Seat? seat = _seats.FirstOrDefault(seat => seat.Token.Matches(token));
             if (seat == null)
-                return EnterResult.Rejected("입장 권한이 없습니다");
+                return EnterResult.Denied("wrong token");
             if (seat.Client != null)
-                return EnterResult.Rejected("이미 입장한 좌석입니다");
+                return EnterResult.Denied("seat taken");
 
             seat.Client = client;
             seat.LastRequestId = 0;
@@ -168,14 +168,14 @@ internal sealed class GameSession
                 return;
             if (_state == GameSessionState.WaitingForPlayers)
             {
-                from.Send(new ErrorMessage { Message = "아직 상대가 입장하지 않았습니다" });
+                from.Send(new CommandResultMessage { RequestId = command.RequestId, Success = false, Reason = RequestFailures.NotReady });
                 return;
             }
 
             // 끝난 세션(닫히는 중인 연결에서 늦게 온 명령)은 경기에 넣지 않는다. 취소된 세션의 경기는 끝나지 않은 채 남아 있다.
             if (_state == GameSessionState.Ended)
             {
-                from.Send(new CommandResultMessage { RequestId = command.RequestId, Success = false, Reason = CommandOutcome.GameOver });
+                from.Send(new CommandResultMessage { RequestId = command.RequestId, Success = false, Reason = RequestFailures.GameOver });
                 return;
             }
 
@@ -266,9 +266,8 @@ internal sealed class GameSession
             }
             finally
             {
-                // 클라이언트는 무효 처리 이벤트보다 나중에 받은 오류 문구를 띄운다.
-                foreach (Seat seat in _seats)
-                    seat.Client?.Send(new ErrorMessage { Message = running ? ShutdownAbortedNotice : ShutdownCancelledNotice });
+                // 무효 처리 이벤트 뒤에 이유를 보낸다(Aborted 만으로는 서버 오류인지 점검인지 알 수 없다).
+                SendError(ConnectionErrors.Maintenance);
                 End("server shutdown");
             }
         }
@@ -302,8 +301,7 @@ internal sealed class GameSession
                 return;
 
             _logger.LogInformation("Session {Session}: not every seat entered within {Seconds}s, cancelled", Id, _options.EnterTimeout.TotalSeconds);
-            foreach (Seat seat in _seats)
-                seat.Client?.Send(new ErrorMessage { Message = CancelledNotice });
+            SendError(ConnectionErrors.MatchCancelled);
             End("match cancelled");
         }
         finally
@@ -428,7 +426,7 @@ internal sealed class GameSession
     private CommandOutcome Apply(Team team, CommandMessage? command)
     {
         if (_game.State.IsGameOver)
-            return CommandOutcome.Fail(CommandOutcome.GameOver);
+            return CommandOutcome.Fail(RequestFailures.GameOver);
 
         CommandOutcome outcome;
         try
@@ -470,6 +468,7 @@ internal sealed class GameSession
     {
         _logger.LogError(exception, "Session {Session}: core error while {Doing}; match aborted. seed={Seed} replay={Replay}",
             Id, doing, _record.Seed, _record.ToJson());
+        _abortedByError = true;
         return _game.Abort();
     }
 
@@ -491,7 +490,8 @@ internal sealed class GameSession
     /// <summary>
     /// 각 좌석의 시점으로 만든 메시지를 보낸다(잠금 안에서 호출. only 가 있으면 그 좌석에만). 다 만든 뒤에 보내므로 일부만 가는 일은 없다.
     /// 끊긴 좌석의 메시지도 만든다(시점 만들기 오류를 좌석 상태와 상관없이 잡는다).
-    /// 만들다 예외가 나면(코어 상태 이상) 경기를 무효 처리하고 오류만 알린 뒤 false 를 돌려준다(종료 이벤트도 시점을 만들어야 보낼 수 있다).
+    /// 만들다 예외가 나면(코어 상태 이상) 경기를 무효 처리하고 false 를 돌려준다. 종료 이벤트도 시점을 만들어야 보낼 수 있어 보내지 못하고,
+    /// 이유(MatchAborted)는 세션을 끝낼 때(EndIfOver) 알린다.
     /// </summary>
     private bool SendViews(string doing, Func<Seat, ServerMessage> build, Seat? only = null)
     {
@@ -503,8 +503,6 @@ internal sealed class GameSession
         catch (Exception exception)
         {
             Abort(exception, doing);
-            foreach (Seat seat in _seats)
-                seat.Client?.Send(new ErrorMessage { Message = AbortedNotice });
             return false;
         }
 
@@ -541,11 +539,25 @@ internal sealed class GameSession
         return Math.Max(0, (int)(_turnDeadline - _time.GetUtcNow()).TotalMilliseconds);
     }
 
-    /// <summary>경기가 끝났으면 세션을 끝낸다(잠금 안에서).</summary>
+    /// <summary>
+    /// 경기가 끝났으면 세션을 끝낸다(잠금 안에서). 서버 오류로 무효 처리되었으면 종료 이벤트 뒤에 그 이유(MatchAborted)를 알린다
+    /// (GameEndReason.Aborted 만으로는 서버 오류인지 점검인지 알 수 없다).
+    /// </summary>
     private void EndIfOver()
     {
-        if (_state != GameSessionState.Ended && _game.State.IsGameOver)
-            End("game over");
+        if (_state == GameSessionState.Ended || !_game.State.IsGameOver)
+            return;
+
+        if (_abortedByError)
+            SendError(ConnectionErrors.MatchAborted);
+        End(_abortedByError ? "match aborted" : "game over");
+    }
+
+    /// <summary>앉아 있는 연결 모두에 연결 오류를 알린다(잠금 안에서).</summary>
+    private void SendError(string code)
+    {
+        foreach (Seat seat in _seats)
+            seat.Client?.Send(new ErrorMessage { Code = code });
     }
 
     /// <summary>세션을 끝낸다(잠금 안에서): 타이머를 멈추고, 앉아 있는 연결을 닫고, GameHost 목록에서 빠진다.</summary>
