@@ -8,12 +8,13 @@ public static class EntryCheck
 {
     /// <summary>
     /// 연결의 첫 메시지를 받아 검사한다. 맞으면 그 메시지를 돌려준다.
-    /// 종류가 T 가 아니거나 버전/설정이 서버와 다르면 이유를 보내고 닫은 뒤 null. 연결이 끊겼으면 그냥 null.
+    /// 종류가 T 가 아니거나 버전/설정이 서버와 다르면 이유를 보내고 닫은 뒤 null.
+    /// 연결이 끊겼거나 ServerOptions.HandshakeTimeout 안에 첫 메시지가 오지 않았으면 그냥 null.
     /// </summary>
     public static async Task<T?> ReceiveFirstAsync<T>(PlayerConnection connection, ServerOptions options, CancellationToken cancellationToken)
         where T : ClientMessage
     {
-        string? text = await connection.ReceiveAsync(cancellationToken);
+        string? text = await connection.ReceiveAsync(cancellationToken, options.HandshakeTimeout);
         if (text == null)
             return null;
 

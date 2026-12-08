@@ -52,11 +52,14 @@ public sealed class PlayerConnection : IGameClient
         _sendLoop = Task.Run(SendLoopAsync);
     }
 
-    /// <summary>다음 텍스트 메시지. 연결이 끊겼거나, 닫혔거나, 제한 시간 동안 아무것도 오지 않았으면 null.</summary>
-    public async Task<string?> ReceiveAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// 다음 텍스트 메시지. 연결이 끊겼거나, 닫혔거나, 제한 시간(기본 ServerOptions.ConnectionTimeout) 동안 아무것도 오지 않았으면 null.
+    /// </summary>
+    public async Task<string?> ReceiveAsync(CancellationToken cancellationToken, TimeSpan? within = null)
     {
+        TimeSpan limit = within ?? _options.ConnectionTimeout;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(_options.ConnectionTimeout);
+        timeout.CancelAfter(limit);
         _message.SetLength(0);
 
         try
@@ -91,7 +94,7 @@ public sealed class PlayerConnection : IGameClient
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            _logger.LogInformation("[{Connection}] timed out: nothing received for {Seconds}s", Id, _options.ConnectionTimeout.TotalSeconds);
+            _logger.LogInformation("[{Connection}] timed out: nothing received for {Seconds}s", Id, limit.TotalSeconds);
             return null;
         }
         catch (Exception exception) when (exception is WebSocketException or OperationCanceledException or ObjectDisposedException)

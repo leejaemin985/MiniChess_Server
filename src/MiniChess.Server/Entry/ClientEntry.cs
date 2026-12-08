@@ -7,18 +7,21 @@ using MiniChess.Server.Matches;
 namespace MiniChess.Server.Entry;
 
 /// <summary>
-/// 클라이언트 연결 하나의 입구(진입 계층). 받은 WebSocket 을 연결(PlayerConnection)로 감싸고, 첫 메시지를 검사한 뒤(EntryCheck)
-/// 로비(JoinMatch)나 인게임(EnterGame)으로 넘긴다. 끝나면 보내기 큐에 남은 메시지를 다 보내고 닫는다.
+/// 클라이언트 연결 하나의 입구(진입 계층). 받은 WebSocket 을 연결(PlayerConnection)로 감싸 연결 목록에 넣고(연결 수 제한),
+/// 첫 메시지를 검사한 뒤(EntryCheck) 로비(JoinMatch)나 인게임(EnterGame)으로 넘긴다.
+/// 끝나면 보내기 큐에 남은 메시지를 다 보내고 닫은 뒤 목록에서 뺀다.
 /// </summary>
 public sealed class ClientEntry
 {
+    private readonly ConnectionRegistry _connections;
     private readonly Lobby _lobby;
     private readonly GameEntry _games;
     private readonly ServerOptions _options;
     private readonly ILogger<PlayerConnection> _connectionLogger;
 
-    public ClientEntry(Lobby lobby, GameEntry games, ServerOptions options, ILogger<PlayerConnection> connectionLogger)
+    public ClientEntry(ConnectionRegistry connections, Lobby lobby, GameEntry games, ServerOptions options, ILogger<PlayerConnection> connectionLogger)
     {
+        _connections = connections;
         _lobby = lobby;
         _games = games;
         _options = options;
@@ -37,6 +40,14 @@ public sealed class ClientEntry
         where T : ClientMessage
     {
         var connection = new PlayerConnection(socket, _connectionLogger, _options);
+        string? refusal = _connections.TryAdd(connection, address);
+        if (refusal != null)
+        {
+            connection.Reject(refusal);
+            await connection.FlushAsync();
+            return;
+        }
+
         try
         {
             if (await EntryCheck.ReceiveFirstAsync<T>(connection, _options, cancellationToken) is { } first)
@@ -45,6 +56,7 @@ public sealed class ClientEntry
         finally
         {
             await connection.FlushAsync();
+            _connections.Remove(connection);
         }
     }
 }

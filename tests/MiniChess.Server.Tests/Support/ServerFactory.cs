@@ -1,3 +1,5 @@
+using System.Net;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
@@ -17,9 +19,13 @@ public sealed class ServerFactory : WebApplicationFactory<Program>
         }));
     }
 
-    /// <summary>설정을 바꾼 새 서버(바꾸지 않은 설정은 코드의 기본값).</summary>
+    /// <summary>
+    /// 설정을 바꾼 새 서버(바꾸지 않은 설정은 코드의 기본값).
+    /// remoteAddress 를 주면 모든 요청이 그 주소에서 온 것으로 보인다(테스트 서버는 보낸 쪽 주소가 없다).
+    /// </summary>
     public WebApplicationFactory<Program> With(
-        Action<GameSessionOptions>? game = null, Action<ServerOptions>? server = null, Action<GameHostOptions>? host = null)
+        Action<GameSessionOptions>? game = null, Action<ServerOptions>? server = null, Action<GameHostOptions>? host = null,
+        IPAddress? remoteAddress = null)
     {
         var gameOptions = new GameSessionOptions();
         game?.Invoke(gameOptions);
@@ -32,6 +38,32 @@ public sealed class ServerFactory : WebApplicationFactory<Program>
             services.AddSingleton(gameOptions);
             services.AddSingleton(serverOptions);
             services.AddSingleton(hostOptions);
+            if (remoteAddress != null)
+                services.AddTransient<IStartupFilter>(_ => new RemoteAddressFilter(remoteAddress));
         }));
+    }
+
+    /// <summary>요청마다 보낸 쪽 주소를 정해 둔 값으로 바꾼다.</summary>
+    private sealed class RemoteAddressFilter : IStartupFilter
+    {
+        private readonly IPAddress _address;
+
+        public RemoteAddressFilter(IPAddress address)
+        {
+            _address = address;
+        }
+
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)
+        {
+            return app =>
+            {
+                app.Use((context, nextMiddleware) =>
+                {
+                    context.Connection.RemoteIpAddress = _address;
+                    return nextMiddleware(context);
+                });
+                next(app);
+            };
+        }
     }
 }

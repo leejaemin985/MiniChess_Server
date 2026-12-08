@@ -26,22 +26,31 @@ builder.Services.AddSingleton<GameHost>();
 builder.Services.AddSingleton<Matchmaker>();
 builder.Services.AddSingleton<Lobby>();
 builder.Services.AddSingleton<GameEntry>();
+builder.Services.AddSingleton<ConnectionRegistry>();
 builder.Services.AddSingleton<ClientEntry>();
 
 WebApplication app = builder.Build();
 app.UseWebSockets();
 
-// 서버를 끌 때(Ctrl+C 등): 연결이 끊기기 전에 짝짓기를 멈추고 기다리던 연결을 닫은 뒤, 남은 경기를 승자 없이 끝낸다.
-// 이렇게 하지 않으면 서버가 연결을 끊는 순서대로 먼저 끊긴 쪽이 진다. 여기서 미리 만들어 두므로 설정 오류도 시작할 때 드러난다.
+// 서버를 끌 때(Ctrl+C 등): 연결이 끊기기 전에 짝짓기를 멈추고 기다리던 연결을 닫은 뒤, 남은 경기를 승자 없이 끝내고,
+// 마지막으로 남은 연결(첫 메시지 전 등)을 닫는다. 이렇게 하지 않으면 서버가 연결을 끊는 순서대로 먼저 끊긴 쪽이 진다.
+// 여기서 미리 만들어 두므로 설정 오류도 시작할 때 드러난다.
 Matchmaker matchmaker = app.Services.GetRequiredService<Matchmaker>();
 GameHost games = app.Services.GetRequiredService<GameHost>();
+ConnectionRegistry connections = app.Services.GetRequiredService<ConnectionRegistry>();
 app.Lifetime.ApplicationStopping.Register(() =>
 {
     matchmaker.Shutdown();
     games.Shutdown();
+    connections.Shutdown();
 });
 
 app.MapGet("/", () => "MiniChess server");
+
+// 운영 확인: 지금 연결 수, 짝을 기다리는 방 수, 도는 경기 수. 서버가 도는 PC 에서 접속할 때만 답한다.
+app.MapGet("/status", (HttpContext context) => IsLocal(context.Connection.RemoteIpAddress)
+    ? Results.Json(new { connections = connections.Count, rooms = matchmaker.RoomCount, sessions = games.Count })
+    : Results.NotFound());
 
 // 클라이언트 접속 지점(WebSocket). 메시지 형식은 MiniChess.Protocol.ProtocolJson 참고. 연결 하나의 처리는 ClientEntry 가 맡는다.
 // 로비 연결: 참가(JoinMatch)와 짝짓기. 짝지어지면 경기 배정(GameAssigned)을 보내고 닫는다.
@@ -66,6 +75,9 @@ void MapClientSocket(string path, Func<ClientEntry, WebSocket, IPAddress?, Cance
         await run(entry, socket, context.Connection.RemoteIpAddress, context.RequestAborted);
     });
 }
+
+// 서버가 도는 PC 에서 온 요청인지(루프백 주소). 주소를 모르면 아니다.
+static bool IsLocal(IPAddress? address) => address != null && IPAddress.IsLoopback(address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address);
 
 // appsettings 의 "MiniChess:{section}" 절을 설정 객체에 읽어 넣는다. 오타 난 항목은 무시하지 않고 오류로 알린다.
 static T Settings<T>(IServiceProvider services, string section) where T : new()

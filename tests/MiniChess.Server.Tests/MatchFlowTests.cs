@@ -4,6 +4,7 @@ using Microsoft.Extensions.Hosting;
 using MiniChess.Core.Controller;
 using MiniChess.Core.Snapshots;
 using MiniChess.Protocol;
+using MiniChess.Server.Entry;
 using MiniChess.Server.Tests.Support;
 using static MiniChess.Server.Tests.Support.MatchSteps;
 
@@ -171,9 +172,10 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         Assert.Equal("Disconnect", ended.GetProperty("Reason").GetString());
     }
 
-    // 서버를 끄면 연결을 끊기 전에 경기를 승자 없이 무효 처리하고 서버 점검을 알린다. 짝을 기다리던 연결에도 알리고 닫는다.
+    // 서버를 끄면 연결을 끊기 전에 경기를 승자 없이 무효 처리하고 서버 점검을 알린다.
+    // 짝을 기다리던 연결과 아직 첫 메시지를 보내지 않은 연결에도 알리고 닫는다.
     [Fact]
-    public async Task ServerShutdown_AbortsTheMatch_AndTellsTheWaiter()
+    public async Task ServerShutdown_AbortsTheMatch_AndTellsEveryoneElse()
     {
         var server = _server.With();
         var (a, b, _, _) = await StartMatchAsync(server);
@@ -181,6 +183,8 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         await using var _b = b;
         await using TestClient waiter = await TestClient.ConnectAsync(server);
         await WaitInQuickMatchAsync(waiter);
+        await using TestClient silent = await TestClient.ConnectAsync(server);
+        await WaitUntilAsync(() => server.Services.GetRequiredService<ConnectionRegistry>().Count == 4);
 
         server.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
 
@@ -193,5 +197,6 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         }
 
         Assert.Contains("점검", (await waiter.NextAsync("Error")).GetProperty("Message").GetString());
+        Assert.Contains("점검", (await silent.NextAsync("Error")).GetProperty("Message").GetString());
     }
 }
