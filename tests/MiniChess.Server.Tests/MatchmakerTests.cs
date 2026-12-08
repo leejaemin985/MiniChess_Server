@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using MiniChess.Core.Common;
 using MiniChess.Protocol;
 using MiniChess.Protocol.Connection;
@@ -8,9 +9,13 @@ using MiniChess.Server.Tests.Support;
 
 namespace MiniChess.Server.Tests;
 
-/// <summary>짝짓기 규칙: 방 찾기와 만들기, 경기 배정, 가득 찬 서버, 퇴장, 서버 종료. 가짜 연결로 소켓 없이 본다.</summary>
+/// <summary>
+/// 대기방 규칙: 방 만들기와 들어가기, 준비와 경기 배정, 새 사람이 오면 풀리는 준비, 경기 뒤 방 복귀와 복귀 시간, 가득 찬 서버, 퇴장, 서버 종료.
+/// 가짜 연결과 가짜 시계로 소켓 없이 본다. 경기 종료는 아무도 들어가지 않아 입장 시간 초과로 취소되게 해서 만든다(취소도 방으로 돌아온다).
+/// </summary>
 public class MatchmakerTests
 {
+    private readonly FakeTimeProvider _time = new();
     private readonly GameHost _games;
     private readonly Matchmaker _matchmaker;
 
@@ -19,109 +24,191 @@ public class MatchmakerTests
         (_games, _matchmaker) = Create(maxSessions: 100);
     }
 
-    private static (GameHost Games, Matchmaker Matchmaker) Create(int maxSessions)
+    private (GameHost Games, Matchmaker Matchmaker) Create(int maxSessions)
     {
-        var games = new GameHost(new GameHostOptions { MaxSessions = maxSessions }, new GameSessionOptions(), TimeProvider.System, NullLoggerFactory.Instance);
-        return (games, new Matchmaker(games, TimeProvider.System, NullLogger<Matchmaker>.Instance));
+        var games = new GameHost(new GameHostOptions { MaxSessions = maxSessions }, new GameSessionOptions(), _time, NullLoggerFactory.Instance);
+        return (games, new Matchmaker(games, new LobbyOptions(), _time, NullLogger<Matchmaker>.Instance));
     }
 
-    // 빠른 대전은 먼저 온 사람이 방을 만들어 기다리고, 다음 사람이 오면 같은 세션이 배정된다.
-    // 먼저 온 쪽이 Player1 좌석 토큰을 받고, 배정 뒤 로비 연결은 닫히고 방은 사라진다.
+    // 빠른 입장은 들어갈 수 있는 방이 없으면 방을 만들고, 다음 사람은 그 방에 들어온다. 방 상태는 각자의 자리와 토큰으로 간다.
     [Fact]
-    public void QuickMatch_AssignsTheFirstTwo_ToOneSession_FirstComerAsPlayer1()
+    public void QuickEntry_OpensARoom_AndTheNextOneEntersIt()
     {
         var first = new FakeClient("first");
         var second = new FakeClient("second");
 
-        Assert.Null(Join(_matchmaker, first, MatchMode.Quick, null));
-        Assert.Empty(first.Received);
+        Assert.Null(Join(first, MatchMode.Quick));
+        Assert.Single(StateOf(first).Members);
+        Assert.Null(Join(second, MatchMode.Quick));
+
         Assert.Equal(1, _matchmaker.RoomCount);
-        Assert.Null(Join(_matchmaker, second, MatchMode.Quick, null));
+        Assert.Equal(StateOf(first).RoomId, StateOf(second).RoomId);
+        Assert.Equal((0, 1), (StateOf(first).YourIndex, StateOf(second).YourIndex));
+        Assert.NotEqual(StateOf(first).RoomToken, StateOf(second).RoomToken);
+        Assert.All(StateOf(first).Members, member => Assert.True(member.InRoom));
+        Assert.Empty(first.Received.OfType<GameAssignedMessage>());
+    }
+
+    // 만든 방에도 빠른 입장으로 들어온다(방은 모두 열려 있다). 방 Id 로도 들어오고(대소문자, 앞뒤 공백 무시),
+    // 자리가 찬 방은 RoomFull, 없는 Id 는 RoomNotFound 다.
+    [Fact]
+    public void CreatedRoom_IsOpenToQuickEntry_AndToItsId()
+    {
+        var host = new FakeClient("host");
+        Join(host, MatchMode.CreateRoom);
+        string id = StateOf(host).RoomId;
+
+        Join(new FakeClient("quick"), MatchMode.Quick);
+        Assert.Equal(2, StateOf(host).Members.Count);
+        Assert.Equal(ConnectionErrors.RoomFull, Join(new FakeClient("late"), MatchMode.JoinRoom, id)?.Code);
+        Assert.Equal(ConnectionErrors.RoomNotFound, Join(new FakeClient("lost"), MatchMode.JoinRoom, "ZZZZZZ")?.Code);
+
+        var other = new FakeClient("other");
+        Join(other, MatchMode.CreateRoom);
+        var friend = new FakeClient("friend");
+        Assert.Null(Join(friend, MatchMode.JoinRoom, $" {StateOf(other).RoomId.ToLowerInvariant()} "));
+        Assert.Equal(StateOf(other).RoomId, StateOf(friend).RoomId);
+    }
+
+    // 두 사람이 모두 준비해야 경기를 배정한다. 첫 자리가 Player1 좌석 토큰을 받고, 로비 연결은 닫히지만 방과 자리는 남는다.
+    [Fact]
+    public void BothReady_AssignsOneSession_FirstSeatAsPlayer1_AndTheRoomStays()
+    {
+        var (first, second) = FillARoom();
+
+        _matchmaker.SetReady(first, true);
+        Assert.True(StateOf(second).Members[0].Ready);
+        Assert.Empty(first.Received.OfType<GameAssignedMessage>());
+        _matchmaker.SetReady(second, true);
 
         Assert.Equal(Team.Player1, SeatOf(first));
         Assert.Equal(Team.Player2, SeatOf(second));
-        Assert.Equal(first.Last<GameAssignedMessage>().SessionId, second.Last<GameAssignedMessage>().SessionId);
         Assert.All(new[] { first, second }, client => Assert.Equal("game assigned", client.ClosedWith));
-        Assert.Equal(0, _matchmaker.RoomCount);
+        Assert.Equal(1, _matchmaker.RoomCount);
         Assert.Equal(1, _games.Count);
     }
 
-    // 친구 대련 방에는 코드로만 들어오고(대소문자 무시), 빠른 대전과 섞이지 않는다. 코드는 한 번 쓰면 사라진다.
+    // 새 사람이 들어오면 먼저 있던 사람의 준비가 풀린다(바뀐 상대를 보고 다시 준비한다).
     [Fact]
-    public void FriendRoom_IsJoinedOnlyByItsCode_AndTheCodeIsUsedOnce()
+    public void Newcomer_ClearsEveryonesReady()
     {
-        var host = new FakeClient("host");
-        var quick = new FakeClient("quick");
-        var guest = new FakeClient("guest");
+        var first = new FakeClient("first");
+        Join(first, MatchMode.Quick);
+        _matchmaker.SetReady(first, true);
+        Assert.True(StateOf(first).Members[0].Ready);
 
-        Join(_matchmaker, host, MatchMode.CreateRoom, null);
-        string code = host.Last<RoomCreatedMessage>().RoomCode;
-        Join(_matchmaker, quick, MatchMode.Quick, null);
-        Assert.Equal(2, _matchmaker.RoomCount);
-        Assert.Null(Join(_matchmaker, guest, MatchMode.JoinRoom, $" {code.ToLowerInvariant()} "));
+        Join(new FakeClient("second"), MatchMode.Quick);
 
-        Assert.Equal(host.Last<GameAssignedMessage>().SessionId, guest.Last<GameAssignedMessage>().SessionId);
-        Assert.Empty(quick.Received);
-        Assert.Equal(1, _matchmaker.RoomCount);
-        Assert.Equal(ConnectionErrors.RoomNotFound, Join(_matchmaker, new FakeClient("late"), MatchMode.JoinRoom, code)?.Code);
+        Assert.All(StateOf(first).Members, member => Assert.False(member.Ready));
     }
 
-    // 세션 수가 다 차면 새로 온 쪽만 거절하고, 먼저 기다리던 사람은 닫지 않고 방에 그대로 둔다.
+    // 경기가 끝나면 두 사람이 방 토큰으로 같은 자리에 돌아온다. 돌아오기 전에는 방에 없는 것으로 보이고, 그동안 방은 찬 방이라
+    // 빠른 입장으로 들어오지 않는다. 둘 다 돌아와 준비하면 다음 경기가 같은 자리 순서로 배정된다.
     [Fact]
-    public void FullServer_RefusesTheNewcomer_AndKeepsTheWaiter()
+    public void AfterTheGame_PlayersReturnWithTheirTokens_AndPlayAgain()
     {
-        (_, Matchmaker full) = Create(maxSessions: 0);
-        var waiter = new FakeClient("waiter");
-        Join(full, waiter, MatchMode.Quick, null);
+        var (first, second) = StartAndEndAGame();
+        RoomStateMessage firstRoom = StateOf(first);
+        RoomStateMessage secondRoom = StateOf(second);
 
-        Assert.Equal(ConnectionErrors.ServerFull, Join(full, new FakeClient("newcomer"), MatchMode.Quick, null)?.Code);
+        var firstBack = new FakeClient("first-back");
+        Assert.Null(_matchmaker.Join(firstBack, Return(firstRoom)));
+        Assert.Equal(new[] { true, false }, StateOf(firstBack).Members.Select(member => member.InRoom));
+        var newcomer = new FakeClient("newcomer");
+        Join(newcomer, MatchMode.Quick);
+        Assert.NotEqual(firstRoom.RoomId, StateOf(newcomer).RoomId);
 
-        Assert.Null(waiter.ClosedWith);
-        Assert.Empty(waiter.Received);
-        Assert.Equal(1, full.RoomCount);
-        full.Leave(waiter);
-        Assert.Equal(0, full.RoomCount);   // 거절된 쪽은 방에 들어가지 않았다
+        var secondBack = new FakeClient("second-back");
+        Assert.Null(_matchmaker.Join(secondBack, Return(secondRoom)));
+        _matchmaker.SetReady(firstBack, true);
+        _matchmaker.SetReady(secondBack, true);
+
+        Assert.Equal(Team.Player1, SeatOf(firstBack));
+        Assert.Equal(Team.Player2, SeatOf(secondBack));
     }
 
-    // 기다리던 사람이 나가면 방이 사라진다. 다음 빠른 대전 참가자는 나간 사람과 짝지어지지 않고, 나간 방의 코드로는 들어갈 수 없다.
+    // 복귀 시간 안에 돌아오지 않은 자리는 비워지고, 그 방에는 다시 새 사람이 들어온다. 늦게 왔거나 맞지 않는 토큰이면 RoomNotFound 다.
+    // 같은 토큰으로 다시 들어오면 새 연결이 자리를 넘겨받고 앞 연결은 닫힌다.
     [Fact]
-    public void Leaving_RemovesTheRoom_AndItsCode()
+    public void UnreturnedSeat_IsFreedAfterTheReturnTimeout()
     {
-        var waiter = new FakeClient("waiter");
-        var host = new FakeClient("host");
-        Join(_matchmaker, waiter, MatchMode.Quick, null);
-        Join(_matchmaker, host, MatchMode.CreateRoom, null);
-        string code = host.Last<RoomCreatedMessage>().RoomCode;
+        var (first, second) = StartAndEndAGame();
+        var firstBack = new FakeClient("first-back");
+        _matchmaker.Join(firstBack, Return(StateOf(first)));
+        Assert.Equal(ConnectionErrors.RoomNotFound, _matchmaker.Join(new FakeClient("guess"), Return(StateOf(first), token: "wrong"))?.Code);
 
-        _matchmaker.Leave(waiter);
-        _matchmaker.Leave(host);
+        _time.Advance(new LobbyOptions().ReturnTimeout);
 
+        RoomStateMessage alone = StateOf(firstBack);
+        Assert.Equal(0, alone.YourIndex);
+        Assert.Single(alone.Members);
+        Assert.Equal(ConnectionErrors.RoomNotFound, _matchmaker.Join(new FakeClient("second-late"), Return(StateOf(second)))?.Code);
+        var newcomer = new FakeClient("newcomer");
+        Join(newcomer, MatchMode.Quick);
+        Assert.Equal(alone.RoomId, StateOf(newcomer).RoomId);
+
+        var takeover = new FakeClient("takeover");
+        Assert.Null(_matchmaker.Join(takeover, Return(StateOf(firstBack))));
+        Assert.Equal("replaced by a new connection", firstBack.ClosedWith);
+        Assert.Equal(2, StateOf(takeover).Members.Count);
+    }
+
+    // 세션 수가 다 차면 준비를 마친 방은 그대로 기다리고(아무도 거절하거나 닫지 않는다), 다른 경기가 끝나 자리가 나면 경기를 배정받는다.
+    [Fact]
+    public void FullServer_TheReadyRoomWaits_UntilASessionEnds()
+    {
+        (GameHost games, Matchmaker full) = Create(maxSessions: 1);
+        var (a, b) = FillARoom(full);
+        full.SetReady(a, true);
+        full.SetReady(b, true);
+        var (c, d) = FillARoom(full);
+        full.SetReady(c, true);
+        full.SetReady(d, true);
+
+        Assert.Equal(1, games.Count);
+        Assert.Empty(c.Received.OfType<GameAssignedMessage>());
+        Assert.Null(c.ClosedWith);
+
+        _time.Advance(new GameSessionOptions().EnterTimeout);   // a, b 가 들어가지 않아 그 경기가 취소된다
+
+        Assert.Equal(c.Last<GameAssignedMessage>().SessionId, d.Last<GameAssignedMessage>().SessionId);
+        Assert.Equal(1, games.Count);
+    }
+
+    // 방에 있던 사람이 나가면 자리가 비고 남은 사람에게 알린다. 모두 나가면 방이 사라져 그 Id 로 들어올 수 없다.
+    [Fact]
+    public void Leaving_FreesTheSeat_AndAnEmptyRoomIsGone()
+    {
+        var (first, second) = FillARoom();
+
+        _matchmaker.Leave(first);
+        RoomStateMessage left = StateOf(second);
+        Assert.Equal(0, left.YourIndex);
+        Assert.Single(left.Members);
+
+        _matchmaker.Leave(second);
         Assert.Equal(0, _matchmaker.RoomCount);
-        var next = new FakeClient("next");
-        Join(_matchmaker, next, MatchMode.Quick, null);
-        Assert.Empty(next.Received);
-        Assert.Equal(ConnectionErrors.RoomNotFound, Join(_matchmaker, new FakeClient("guest"), MatchMode.JoinRoom, code)?.Code);
+        Assert.Equal(ConnectionErrors.RoomNotFound, Join(new FakeClient("guest"), MatchMode.JoinRoom, left.RoomId)?.Code);
     }
 
-    // 서버를 끄면 기다리던 사람들에게 서버 점검을 알리고 닫는다. 그 뒤의 참가는 거절한다.
+    // 서버를 끄면 방에 있던 사람들에게 서버 점검을 알리고 닫는다. 그 뒤의 참가는 거절한다.
     [Fact]
-    public void Shutdown_TellsEveryoneWaiting_AndRefusesNewJoins()
+    public void Shutdown_TellsEveryoneInARoom_AndRefusesNewJoins()
     {
-        var waiter = new FakeClient("waiter");
+        var (first, second) = FillARoom();
         var host = new FakeClient("host");
-        Join(_matchmaker, waiter, MatchMode.Quick, null);
-        Join(_matchmaker, host, MatchMode.CreateRoom, null);
+        Join(host, MatchMode.CreateRoom);
 
         _matchmaker.Shutdown();
 
-        foreach (FakeClient client in new[] { waiter, host })
+        foreach (FakeClient client in new[] { first, second, host })
         {
             Assert.Equal(ConnectionErrors.Maintenance, client.Last<ErrorMessage>().Code);
             Assert.NotNull(client.ClosedWith);
         }
 
         Assert.Equal(0, _matchmaker.RoomCount);
-        Assert.Equal(ConnectionErrors.Maintenance, Join(_matchmaker, new FakeClient("late"), MatchMode.Quick, null)?.Code);
+        Assert.Equal(ConnectionErrors.Maintenance, Join(new FakeClient("late"), MatchMode.Quick)?.Code);
     }
 
     // 닉네임이 규칙에 맞지 않으면 거절하고 방에 넣지 않는다.
@@ -139,7 +226,7 @@ public class MatchmakerTests
     }
 
     // 같은 키면 같은 PlayerId, 다른 키면 다른 ID 다. 키가 없거나 형식이 틀리면 참가마다 새 ID 다.
-    // 서버 비밀값이 바뀌면(서버를 다시 켬) 같은 키도 다른 ID 가 된다. ID 는 방 코드 글자로 8자다.
+    // 서버 비밀값이 바뀌면(서버를 다시 켬) 같은 키도 다른 ID 가 된다. ID 는 방 Id 글자로 8자다.
     [Fact]
     public void PlayerId_FollowsTheKey()
     {
@@ -152,12 +239,46 @@ public class MatchmakerTests
         Assert.NotEqual(ids.IdOf(null), ids.IdOf(null));
         Assert.NotEqual(ids.IdOf("not-a-key"), ids.IdOf("not-a-key"));
         Assert.NotEqual(id, new PlayerIds().IdOf(key));
-        Assert.All(new[] { id, ids.IdOf(null) }, value => Assert.True(value.Length == PlayerKeys.IdLength && value.All(c => RoomCodes.Alphabet.Contains(c)), value));
+        Assert.All(new[] { id, ids.IdOf(null) }, value => Assert.True(value.Length == PlayerKeys.IdLength && value.All(c => RoomIds.Alphabet.Contains(c)), value));
     }
 
+    private Refusal? Join(IGameClient client, MatchMode mode, string? roomId = null) => Join(_matchmaker, client, mode, roomId);
+
     /// <summary>그 방식으로 참가한다(닉네임은 규칙에 맞는 값).</summary>
-    private static Refusal? Join(Matchmaker matchmaker, IGameClient client, MatchMode mode, string? roomCode) =>
-        matchmaker.Join(client, new JoinMatchMessage { Mode = mode, RoomCode = roomCode, Nickname = "홍길동" });
+    private static Refusal? Join(Matchmaker matchmaker, IGameClient client, MatchMode mode, string? roomId = null) =>
+        matchmaker.Join(client, new JoinMatchMessage { Mode = mode, RoomId = roomId, Nickname = "홍길동" });
+
+    /// <summary>받은 방 상태의 방으로 돌아가는 참가 메시지. token 을 주면 그 토큰을 낸다.</summary>
+    private static JoinMatchMessage Return(RoomStateMessage state, string? token = null) =>
+        new() { Mode = MatchMode.ReturnToRoom, RoomId = state.RoomId, RoomToken = token ?? state.RoomToken, Nickname = "홍길동" };
+
+    private static RoomStateMessage StateOf(FakeClient client) => client.Last<RoomStateMessage>();
+
+    /// <summary>빠른 입장 두 사람으로 한 방을 채운다(먼저 온 쪽이 첫 자리).</summary>
+    private (FakeClient First, FakeClient Second) FillARoom(Matchmaker? matchmaker = null)
+    {
+        matchmaker ??= _matchmaker;
+        var first = new FakeClient("first");
+        var second = new FakeClient("second");
+        Join(matchmaker, first, MatchMode.Quick);
+        Join(matchmaker, second, MatchMode.Quick);
+        Assert.Equal(StateOf(first).RoomId, StateOf(second).RoomId);
+        return (first, second);
+    }
+
+    /// <summary>방을 채워 둘 다 준비해 경기를 배정받고, 아무도 경기에 들어가지 않아 입장 시간 초과로 취소되게 한다.</summary>
+    private (FakeClient First, FakeClient Second) StartAndEndAGame()
+    {
+        var (first, second) = FillARoom();
+        _matchmaker.SetReady(first, true);
+        _matchmaker.SetReady(second, true);
+        Assert.Equal(1, _games.Count);
+
+        _time.Advance(new GameSessionOptions().EnterTimeout);
+
+        Assert.Equal(0, _games.Count);
+        return (first, second);
+    }
 
     /// <summary>client 가 배정받은 토큰으로 들어간 좌석의 팀.</summary>
     private Team SeatOf(FakeClient client)

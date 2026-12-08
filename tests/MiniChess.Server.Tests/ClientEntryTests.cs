@@ -32,9 +32,9 @@ public class ClientEntryTests : IClassFixture<ServerFactory>
         var server = _server.With(server: options => options.MaxConnections = 2);
         TestClient waiter = await TestClient.ConnectAsync(server);
         await using TestClient host = await TestClient.ConnectAsync(server);
-        await WaitInQuickMatchAsync(waiter);
+        await WaitInRoomAsync(waiter);
         await host.SendAsync(Join(MatchMode.CreateRoom));
-        await host.NextAsync("RoomCreated");
+        await host.NextAsync("RoomState");
 
         await using TestClient late = await TestClient.ConnectAsync(server);
         Assert.Equal(ConnectionErrors.ServerFull, await late.NextErrorAsync());
@@ -43,7 +43,7 @@ public class ClientEntryTests : IClassFixture<ServerFactory>
         await waiter.DisposeAsync();
         await WaitUntilAsync(() => ConnectionsOf(server).Count == 1);
         await using TestClient next = await TestClient.ConnectAsync(server);
-        await WaitInQuickMatchAsync(next);
+        await WaitInRoomAsync(next);
     }
 
     // 한 주소의 연결 수가 다 차면 그 주소의 새 연결을 거절한다.
@@ -52,7 +52,7 @@ public class ClientEntryTests : IClassFixture<ServerFactory>
     {
         var server = _server.With(server: options => options.MaxConnectionsPerAddress = 1, remoteAddress: Home);
         await using TestClient first = await TestClient.ConnectAsync(server);
-        await WaitInQuickMatchAsync(first);
+        await WaitInRoomAsync(first);
 
         await using TestClient second = await TestClient.ConnectAsync(server);
 
@@ -66,7 +66,7 @@ public class ClientEntryTests : IClassFixture<ServerFactory>
         var server = _server.With(server: options => options.HandshakeTimeout = TimeSpan.FromMilliseconds(300));
         await using TestClient silent = await TestClient.ConnectAsync(server);
         await using TestClient joined = await TestClient.ConnectAsync(server);
-        await WaitInQuickMatchAsync(joined);
+        await WaitInRoomAsync(joined);
 
         await silent.WaitClosedAsync();
         await Task.Delay(TimeSpan.FromMilliseconds(400));
@@ -74,13 +74,13 @@ public class ClientEntryTests : IClassFixture<ServerFactory>
         await joined.NextAsync("Pong");
     }
 
-    // /status 는 서버가 도는 PC 에서만 연결 수, 기다리는 방 수, 경기 수를 보여 준다.
+    // /status 는 서버가 도는 PC 에서만 연결 수, 대기방 수, 경기 수를 보여 준다.
     [Fact]
     public async Task Status_ShowsTheCounts_OnlyToTheServerPc()
     {
         var local = _server.With(remoteAddress: IPAddress.Loopback);
         await using TestClient waiter = await TestClient.ConnectAsync(local);
-        await WaitInQuickMatchAsync(waiter);
+        await WaitInRoomAsync(waiter);
 
         JsonElement status = JsonDocument.Parse(await local.CreateClient().GetStringAsync("/status")).RootElement;
 

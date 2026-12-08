@@ -7,9 +7,9 @@ using MiniChess.Server.Game;
 namespace MiniChess.Server.Matches;
 
 /// <summary>
-/// 로비 연결(/ws) 하나의 수명(첫 메시지 JoinMatch 검사를 마친 뒤): 짝짓기(Matchmaker.Join) → 짝을 기다리며 Ping 에 답함
-/// → 경기가 배정되면 Matchmaker 가 GameAssignedMessage 를 보내고 연결을 닫는다. 경기는 클라이언트가 인게임 연결(/game)로 따로 들어가서 한다.
-/// 연결 처리 중 어떤 예외가 나도 기다리던 방에서 나가는 처리는 반드시 한다.
+/// 로비 연결(/ws) 하나의 수명(첫 메시지 JoinMatch 검사를 마친 뒤): 대기방에 들어감(Matchmaker.Join, 방 복귀 포함) → 방에서 준비와 Ping 을 받음
+/// → 두 사람이 모두 준비하면 Matchmaker 가 GameAssignedMessage 를 보내고 연결을 닫는다. 경기는 클라이언트가 인게임 연결(/game)로 따로 들어가서 하고,
+/// 끝나면 새 로비 연결로 방에 돌아온다. 연결 처리 중 어떤 예외가 나도 방에서 나가는 처리는 반드시 한다.
 /// </summary>
 public sealed class Lobby
 {
@@ -34,7 +34,7 @@ public sealed class Lobby
             }
 
             while (await connection.ReceiveAsync(cancellationToken) is { } text)
-                HandleWhileWaiting(connection, ProtocolJson.DecodeClient(text));
+                HandleInRoom(connection, ProtocolJson.DecodeClient(text));
         }
         catch (Exception exception)
         {
@@ -47,11 +47,14 @@ public sealed class Lobby
         }
     }
 
-    /// <summary>짝을 기다리는 동안 온 메시지: Ping 에만 답한다. 경기 명령은 인게임 연결로 보내야 하므로 요청 실패(NotReady)로 답한다.</summary>
-    private void HandleWhileWaiting(PlayerConnection connection, ClientMessage? message)
+    /// <summary>방에 있는 동안 온 메시지: 준비와 Ping. 경기 명령은 인게임 연결로 보내야 하므로 요청 실패(NotReady)로 답한다.</summary>
+    private void HandleInRoom(PlayerConnection connection, ClientMessage? message)
     {
         switch (message)
         {
+            case ReadyMessage ready:
+                _matchmaker.SetReady(connection, ready.Ready);
+                break;
             case PingMessage:
                 connection.Send(new PongMessage());
                 break;

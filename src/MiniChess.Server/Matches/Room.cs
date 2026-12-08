@@ -2,58 +2,84 @@ using MiniChess.Server.Game;
 
 namespace MiniChess.Server.Matches;
 
-/// <summary>방 종류. 같은 종류의 방끼리만 섞이지 않게 나눈다.</summary>
-public enum RoomKind
-{
-    /// <summary>빠른 대전: 열린 빠른 대전 방에 누구든 들어온다.</summary>
-    Quick,
-
-    /// <summary>친구 대련: 방 코드를 아는 사람만 들어온다.</summary>
-    Friend,
-}
-
 /// <summary>
-/// 짝을 기다리는 방 하나. 만든 사람이 먼저 들어 있고, 자리(Capacity)가 다 차면 Matchmaker 가 경기를 배정하고 방을 없앤다.
-/// 먼저 들어온 사람부터 Player1, Player2 좌석을 받는다. RoomRegistry 를 거쳐 Matchmaker 의 잠금 안에서만 바꾼다.
+/// 대기방 하나. 두 자리(Capacity)이고, 들어온 차례대로 자리가 이어진다(첫 자리가 경기의 Player1).
+/// 두 사람이 모두 방에 있고 준비하면 Matchmaker 가 경기를 배정한다. 경기 동안(SessionId) 연결은 닫히고 자리만 남는다.
+/// 경기가 끝나면 자리 주인이 방 토큰으로 돌아온다. 자리가 모두 빠지면 방이 사라진다.
+/// 방은 모두 열려 있다(빠른 입장과 방 Id 로 누구든 들어온다). RoomRegistry 를 거쳐 Matchmaker 의 잠금 안에서만 바꾼다.
 /// </summary>
 public sealed class Room
 {
     /// <summary>방 하나의 자리 수(경기 하나의 좌석 수).</summary>
     public const int Capacity = 2;
 
-    private readonly List<IGameClient> _members = new();
-    private readonly Dictionary<IGameClient, PlayerProfile> _players = new();
+    private readonly List<RoomSeat> _seats = new();
 
-    internal Room(string id, RoomKind kind, string? code, DateTimeOffset createdAt)
+    internal Room(string id, DateTimeOffset createdAt)
     {
         Id = id;
-        Kind = kind;
-        Code = code;
         CreatedAt = createdAt;
     }
 
+    /// <summary>방 Id(RoomIds 형식). 공개 값이다(친구에게 알려 주고, 로그에도 남긴다).</summary>
     public string Id { get; }
-
-    public RoomKind Kind { get; }
-
-    /// <summary>친구 대련 방 코드(RoomCodes 형식). 빠른 대전 방은 null.</summary>
-    public string? Code { get; }
 
     public DateTimeOffset CreatedAt { get; }
 
-    /// <summary>들어온 차례대로의 사람들.</summary>
-    public IReadOnlyList<IGameClient> Members => _members;
+    /// <summary>들어온 차례대로의 자리.</summary>
+    public IReadOnlyList<RoomSeat> Seats => _seats;
 
-    public bool IsFull => _members.Count >= Capacity;
+    /// <summary>배정한 경기의 세션 Id. 경기 중이 아니면 null.</summary>
+    public string? SessionId { get; internal set; }
 
-    /// <summary>들어온 사람의 플레이어(닉네임, PlayerId). 경기가 배정되면 그 좌석에 넘긴다.</summary>
-    public PlayerProfile PlayerOf(IGameClient member) => _players[member];
+    public bool IsPlaying => SessionId != null;
 
-    internal void Add(IGameClient member, PlayerProfile player)
+    /// <summary>새 사람이 들어올 수 있다: 경기 중이 아니고 자리가 남았다(돌아오기를 기다리는 자리도 찬 자리다).</summary>
+    public bool CanEnter => !IsPlaying && _seats.Count < Capacity;
+
+    /// <summary>경기를 배정할 수 있다: 경기 중이 아니고, 자리가 다 찼고, 모두 방에 있고 준비했다.</summary>
+    public bool IsReadyToStart => !IsPlaying && _seats.Count == Capacity && _seats.All(seat => seat.InRoom && seat.Ready);
+
+    /// <summary>경기가 끝난 뒤 돌아오지 않은 자리를 비울 타이머. 없으면 null.</summary>
+    internal ITimer? ReturnTimer { get; set; }
+
+    /// <summary>연결 client 가 앉은 자리. 없으면 null.</summary>
+    public RoomSeat? SeatOf(IGameClient client) => _seats.FirstOrDefault(seat => seat.Client == client);
+
+    internal RoomSeat Add(PlayerProfile player, IGameClient client)
     {
-        _members.Add(member);
-        _players.Add(member, player);
+        var seat = new RoomSeat(player, client);
+        _seats.Add(seat);
+        return seat;
     }
 
-    internal bool Remove(IGameClient member) => _players.Remove(member) && _members.Remove(member);
+    internal void Remove(RoomSeat seat) => _seats.Remove(seat);
+}
+
+/// <summary>
+/// 대기방의 자리 하나: 처음 들어온 사람(플레이어, 방 토큰), 준비 여부, 지금 방에 있는 연결.
+/// 경기가 배정되면 연결은 닫히고 자리만 남는다(Client 가 null). 경기가 끝나면 방 토큰으로 돌아와 연결이 다시 붙는다.
+/// </summary>
+public sealed class RoomSeat
+{
+    internal RoomSeat(PlayerProfile player, IGameClient client)
+    {
+        Player = player;
+        Client = client;
+    }
+
+    public PlayerProfile Player { get; }
+
+    /// <summary>경기가 끝난 뒤 이 자리로 돌아올 때 내는 토큰(좌석 토큰과 같은 형식). 값은 로그에 남기지 않는다.</summary>
+    public SessionToken Token { get; } = SessionToken.New();
+
+    /// <summary>지금 방에 있는 연결. 경기 중이거나 경기가 끝나고 아직 돌아오지 않았으면 null.</summary>
+    public IGameClient? Client { get; internal set; }
+
+    public bool InRoom => Client != null;
+
+    public bool Ready { get; internal set; }
+
+    /// <summary>이 시각까지 돌아오지 않으면 자리를 비운다. 돌아오기를 기다리는 자리가 아니면 null.</summary>
+    public DateTimeOffset? ReturnBy { get; internal set; }
 }

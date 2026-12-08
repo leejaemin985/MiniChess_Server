@@ -13,7 +13,7 @@ namespace MiniChess.Server.Connections;
 ///   - 보내기: Send 는 보낼 메시지를 큐에 넣기만 하고 바로 돌아온다(경기 잠금을 쥔 채 네트워크를 기다리지 않는다).
 ///     보내기 루프가 하나씩 보내며, 제한 시간 안에 못 보내거나 큐가 넘치면(상대가 받지 않음) 연결을 끊는다.
 ///   - 받기: 한 곳(연결의 메시지 루프)에서만 차례로 부른다. 제한 시간(ServerOptions.ConnectionTimeout) 동안 아무 메시지도 오지 않으면 끊긴 것으로 본다.
-/// 메시지 본문은 Debug 로그로만 남긴다(appsettings 에서 "MiniChess.Server.Connections": "Debug" 로 켠다). 좌석 토큰 값은 가린다.
+/// 메시지 본문은 Debug 로그로만 남긴다(appsettings 에서 "MiniChess.Server.Connections": "Debug" 로 켠다). 좌석 토큰, 방 토큰, 플레이어 키 값은 가린다.
 /// </summary>
 public sealed class PlayerConnection : IGameClient
 {
@@ -23,8 +23,8 @@ public sealed class PlayerConnection : IGameClient
     /// <summary>보내지 못하고 쌓인 메시지가 이만큼이면 상대가 받지 않는 것으로 보고 끊는다.</summary>
     private const int MaxQueuedMessages = 256;
 
-    /// <summary>메시지 본문 안의 비밀 값(좌석 토큰, 플레이어 키). 로그에 남기지 않는다.</summary>
-    private static readonly Regex SecretValue = new("\"(SessionToken|PlayerKey)\"\\s*:\\s*\"[^\"]*\"", RegexOptions.Compiled);
+    /// <summary>메시지 본문 안의 비밀 값(좌석 토큰, 방 토큰, 플레이어 키). 로그에 남기지 않는다.</summary>
+    private static readonly Regex SecretValue = new("\"(SessionToken|RoomToken|PlayerKey)\"\\s*:\\s*\"[^\"]*\"", RegexOptions.Compiled);
 
     private readonly WebSocket _socket;
     private readonly ILogger _logger;

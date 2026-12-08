@@ -5,84 +5,130 @@ using MiniChess.Server.Game;
 namespace MiniChess.Server.Matches;
 
 /// <summary>
-/// 서버의 방 목록: 짝을 기다리는 방들. 방 코드와 사람으로 방을 찾고, 종류별로 자리가 남은 방을 오래된 것부터 찾는다.
-/// 경기가 배정되거나 사람이 모두 나간 방은 목록에서 빠진다.
-/// 스레드 안전하지 않다. Matchmaker 의 잠금 안에서만 쓴다.
+/// 서버의 대기방 목록. 방 Id, 방에 있는 연결, 배정한 세션 Id 로 방을 찾고, 들어갈 수 있는 방을 오래된 것부터 찾는다.
+/// 자리가 모두 빠진 방은 목록에서 빠진다. 스레드 안전하지 않다. Matchmaker 의 잠금 안에서만 쓴다.
 /// </summary>
 public sealed class RoomRegistry
 {
-    /// <summary>방 Id 길이(16진수 글자).</summary>
-    private const int IdLength = 8;
-
     /// <summary>만든 차례대로의 방들.</summary>
     private readonly List<Room> _rooms = new();
 
-    private readonly Dictionary<string, Room> _byCode = new();
-    private readonly Dictionary<IGameClient, Room> _byMember = new();
+    private readonly Dictionary<string, Room> _byId = new();
+    private readonly Dictionary<IGameClient, Room> _byClient = new();
+    private readonly Dictionary<string, Room> _bySession = new();
 
     public int Count => _rooms.Count;
 
     /// <summary>만든 차례대로의 방들(지금 목록의 복사본).</summary>
     public IReadOnlyList<Room> List() => _rooms.ToList();
 
-    /// <summary>host(그 플레이어)가 들어 있는 새 방을 만든다. 친구 대련 방이면 쓰이지 않는 방 코드를 발급한다.</summary>
-    public Room Open(RoomKind kind, IGameClient host, PlayerProfile player, DateTimeOffset now)
+    /// <summary>client(그 플레이어)가 첫 자리에 앉은 새 방을 만든다. 쓰이지 않는 방 Id 를 발급한다.</summary>
+    public Room Open(IGameClient client, PlayerProfile player, DateTimeOffset now)
     {
-        var room = new Room(Guid.NewGuid().ToString("N")[..IdLength], kind, kind == RoomKind.Friend ? NewCode() : null, now);
+        var room = new Room(NewId(), now);
         _rooms.Add(room);
-        if (room.Code != null)
-            _byCode.Add(room.Code, room);
-        Join(room, host, player);
+        _byId.Add(room.Id, room);
+        Enter(room, client, player);
         return room;
     }
 
-    /// <summary>그 방 코드(Normalize 한 값)의 방. 없으면 null.</summary>
-    public Room? FindByCode(string? code) => code != null && _byCode.TryGetValue(code, out Room? room) ? room : null;
+    /// <summary>그 Id(Normalize 한 값)의 방. 없으면 null.</summary>
+    public Room? Find(string? id) => id != null && _byId.TryGetValue(id, out Room? room) ? room : null;
 
-    /// <summary>자리가 남은 그 종류의 방 중 가장 오래된 것. 없으면 null.</summary>
-    public Room? FindOpen(RoomKind kind) => _rooms.FirstOrDefault(room => room.Kind == kind && !room.IsFull);
+    /// <summary>들어갈 수 있는 방(Room.CanEnter) 중 가장 오래된 것. 없으면 null.</summary>
+    public Room? FindEnterable() => _rooms.FirstOrDefault(room => room.CanEnter);
 
-    /// <summary>member 가 들어 있는 방. 없으면 null.</summary>
-    public Room? RoomOf(IGameClient member) => _byMember.GetValueOrDefault(member);
+    /// <summary>client 가 지금 들어 있는 방. 없으면 null.</summary>
+    public Room? RoomOf(IGameClient client) => _byClient.GetValueOrDefault(client);
 
-    public void Join(Room room, IGameClient member, PlayerProfile player)
+    /// <summary>그 세션을 배정한 방. 없으면 null.</summary>
+    public Room? RoomOfSession(string sessionId) => _bySession.GetValueOrDefault(sessionId);
+
+    /// <summary>client 를 방의 새 자리에 앉힌다.</summary>
+    public RoomSeat Enter(Room room, IGameClient client, PlayerProfile player)
     {
-        room.Add(member, player);
-        _byMember.Add(member, room);
+        RoomSeat seat = room.Add(player, client);
+        _byClient.Add(client, room);
+        return seat;
     }
 
-    /// <summary>member 를 그 방에서 뺀다. 방이 비면 방도 없앤다. 방에 없었으면 false.</summary>
-    public bool Leave(IGameClient member)
+    /// <summary>자리에 연결을 붙인다(방 복귀). 자리에 앞 연결이 남아 있으면 떼어 돌려준다(부른 쪽이 닫는다).</summary>
+    public IGameClient? Attach(Room room, RoomSeat seat, IGameClient client)
     {
-        if (!_byMember.Remove(member, out Room? room))
+        IGameClient? previous = seat.Client;
+        if (previous != null)
+            _byClient.Remove(previous);
+        seat.Client = client;
+        _byClient.Add(client, room);
+        return previous;
+    }
+
+    /// <summary>자리에서 연결만 뗀다(경기 배정). 자리는 남는다.</summary>
+    public void Detach(RoomSeat seat)
+    {
+        if (seat.Client == null)
+            return;
+
+        _byClient.Remove(seat.Client);
+        seat.Client = null;
+    }
+
+    /// <summary>방에 경기를 배정했다.</summary>
+    public void StartSession(Room room, string sessionId)
+    {
+        room.SessionId = sessionId;
+        _bySession.Add(sessionId, room);
+    }
+
+    /// <summary>방의 경기가 끝났다.</summary>
+    public void EndSession(Room room)
+    {
+        if (room.SessionId == null)
+            return;
+
+        _bySession.Remove(room.SessionId);
+        room.SessionId = null;
+    }
+
+    /// <summary>자리를 비운다. 방이 비면 방도 없앤다(그러면 true).</summary>
+    public bool Vacate(Room room, RoomSeat seat)
+    {
+        Detach(seat);
+        room.Remove(seat);
+        if (room.Seats.Count > 0)
             return false;
 
-        room.Remove(member);
-        if (room.Members.Count == 0)
-            Remove(room);
+        Remove(room);
         return true;
     }
 
-    /// <summary>방을 없앤다(경기 배정, 서버 종료). 들어 있던 사람들도 목록에서 빠진다.</summary>
+    /// <summary>방을 없앤다(마지막 자리가 빠짐, 서버 종료). 방에 있던 연결과 배정한 세션도 목록에서 빠지고, 복귀 타이머를 멈춘다.</summary>
     public void Remove(Room room)
     {
-        foreach (IGameClient member in room.Members)
-            _byMember.Remove(member);
-        if (room.Code != null)
-            _byCode.Remove(room.Code);
+        foreach (RoomSeat seat in room.Seats)
+        {
+            if (seat.Client != null)
+                _byClient.Remove(seat.Client);
+        }
+
+        if (room.SessionId != null)
+            _bySession.Remove(room.SessionId);
+        room.ReturnTimer?.Dispose();
+        room.ReturnTimer = null;
+        _byId.Remove(room.Id);
         _rooms.Remove(room);
     }
 
-    /// <summary>아직 쓰이지 않는 새 방 코드. 짐작할 수 없게 암호학적 난수로 만든다.</summary>
-    private string NewCode()
+    /// <summary>아직 쓰이지 않는 새 방 Id. 짐작할 수 없게 암호학적 난수로 만든다.</summary>
+    private string NewId()
     {
         while (true)
         {
-            string code = new(Enumerable.Range(0, RoomCodes.Length)
-                .Select(_ => RoomCodes.Alphabet[RandomNumberGenerator.GetInt32(RoomCodes.Alphabet.Length)])
+            string id = new(Enumerable.Range(0, RoomIds.Length)
+                .Select(_ => RoomIds.Alphabet[RandomNumberGenerator.GetInt32(RoomIds.Alphabet.Length)])
                 .ToArray());
-            if (!_byCode.ContainsKey(code))
-                return code;
+            if (!_byId.ContainsKey(id))
+                return id;
         }
     }
 }

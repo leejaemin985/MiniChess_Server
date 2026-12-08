@@ -6,13 +6,16 @@ using MiniChess.Server.Game;
 namespace MiniChess.Server.Matches;
 
 /// <summary>
-/// 짝짓기 규칙. 참가 방식(MatchMode)대로 방(RoomRegistry)을 찾거나 만들고, 방이 차면 인게임 세션을 만들어(GameHost.TryCreate)
-/// 방의 사람마다 자기 좌석 토큰을 담은 경기 배정(GameAssignedMessage)을 보낸 뒤 로비 연결을 닫는다. 배정된 방은 사라진다.
-///   - 참가할 때 닉네임(Nicknames 규칙)을 검사하고 PlayerId 를 정한다(PlayerIds). 둘은 방에서 기다리다 세션의 좌석으로 넘어간다.
-///   - 빠른 대전: 자리가 남은 빠른 대전 방에 들어가고, 없으면 새 방을 만들어 기다린다.
-///   - 방 만들기: 친구 대련 방을 만들어 방 코드를 알려 주고(RoomCreatedMessage) 기다린다. 방 참가: 그 코드의 방에 들어간다.
-///   - 세션 수가 다 차서 세션을 만들 수 없으면 새로 온 쪽만 거절한다. 방과 먼저 기다리던 사람은 그대로 남는다.
+/// 대기방 규칙. 참가 방식(MatchMode)대로 방(RoomRegistry)에 넣고, 방이 바뀔 때마다 방에 있는 사람에게 방 상태(RoomStateMessage)를 보낸다.
+///   - 참가할 때 닉네임(Nicknames 규칙)을 검사하고 PlayerId 를 정한다(PlayerIds). 방에서는 처음 들어올 때의 플레이어를 그대로 쓴다.
+///   - 빠른 입장: 들어갈 수 있는 방 중 가장 오래된 곳에 들어가고, 없으면 방을 만든다. 방 만들기: 새 방을 만든다. 방 입장: 그 Id 의 방에 들어간다.
+///   - 새 사람이 들어오면 모두의 준비가 풀린다. 두 사람이 모두 방에 있고 준비하면 인게임 세션을 만들어(GameHost.TryCreate)
+///     자리마다 좌석 토큰을 담은 경기 배정(GameAssignedMessage)을 보내고 로비 연결을 닫는다. 첫 자리가 Player1 이다. 자리와 방은 남는다.
+///   - 세션 수가 다 차서 세션을 만들 수 없으면 준비를 마친 방은 그대로 두었다가, 다른 세션이 끝나면 다시 시도한다.
+///   - 경기가 끝나면(GameHost.SessionEnded, 취소 포함) 자리 주인이 방 토큰으로 돌아온다(ReturnToRoom). LobbyOptions.ReturnTimeout 안에 돌아오지 않은 자리는 비운다.
+///   - 방에 있는 연결이 끊기면 그 자리를 비운다. 자리가 모두 빠진 방은 사라진다.
 /// 모든 처리를 잠금 하나로 차례로 한다. 잠금 안에서는 세션 생성(0.05ms 수준)과 보내기 큐에 넣기만 하고 네트워크를 기다리지 않는다.
+/// 경기 종료 알림은 끝나는 세션의 잠금 안에서 오므로, 잠금 순서는 세션 → 이 잠금 → GameHost 다(이 잠금 안에서 세션을 부르지 않는다).
 /// 연결은 IGameClient 로만 다룬다(누가 연결을 받는지 모른다).
 /// </summary>
 public sealed class Matchmaker
@@ -21,20 +24,23 @@ public sealed class Matchmaker
     private readonly RoomRegistry _rooms = new();
     private readonly PlayerIds _playerIds = new();
     private readonly GameHost _games;
+    private readonly LobbyOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger<Matchmaker> _logger;
 
     /// <summary>서버를 끄는 중이다(_gate 안에서만 쓴다). 더는 참가를 받지 않는다.</summary>
     private bool _stopping;
 
-    public Matchmaker(GameHost games, TimeProvider time, ILogger<Matchmaker> logger)
+    public Matchmaker(GameHost games, LobbyOptions options, TimeProvider time, ILogger<Matchmaker> logger)
     {
         _games = games;
+        _options = options;
         _time = time;
         _logger = logger;
+        games.SessionEnded += OnSessionEnded;
     }
 
-    /// <summary>지금 짝을 기다리는 방 수.</summary>
+    /// <summary>지금 있는 대기방 수(경기 중인 방 포함).</summary>
     public int RoomCount
     {
         get
@@ -45,8 +51,8 @@ public sealed class Matchmaker
     }
 
     /// <summary>
-    /// 참가 메시지의 방식대로 방을 찾거나 만든다. 방이 차면 경기를 배정한다. 참가할 수 없으면 거절 사유를 돌려준다(방에 넣지 않는다).
-    /// 방 코드는 방 참가(JoinRoom)일 때만 쓴다(대소문자 무시). 닉네임은 앞뒤 공백을 자른 값을 쓴다.
+    /// 참가 메시지의 방식대로 방에 넣는다(방 복귀면 그 자리에 다시 붙인다). 들어갈 수 없으면 거절 사유를 돌려준다(방에 넣지 않는다).
+    /// 방 Id 는 대소문자를 무시한다. 닉네임은 앞뒤 공백을 자른 값을 쓴다.
     /// </summary>
     public Refusal? Join(IGameClient client, JoinMatchMessage join)
     {
@@ -64,29 +70,29 @@ public sealed class Matchmaker
             switch (join.Mode)
             {
                 case MatchMode.Quick:
-                    Room? open = _rooms.FindOpen(RoomKind.Quick);
+                    Room? open = _rooms.FindEnterable();
                     if (open == null)
-                    {
-                        Room room = _rooms.Open(RoomKind.Quick, client, player, _time.GetUtcNow());
-                        _logger.LogInformation("{Client} ({Player}) waiting in quick room {Room}; {Count} rooms", client.Id, player, room.Id, _rooms.Count);
-                        return null;
-                    }
-
-                    return Enter(open, client, player);
+                        Open(client, player, "quick entry");
+                    else
+                        Enter(open, client, player);
+                    return null;
 
                 case MatchMode.CreateRoom:
-                    Room hosted = _rooms.Open(RoomKind.Friend, client, player, _time.GetUtcNow());
-                    client.Send(new RoomCreatedMessage { RoomCode = hosted.Code });
-                    _logger.LogInformation("{Client} ({Player}) created friend room {Room} ({Code}); {Count} rooms",
-                        client.Id, player, hosted.Id, hosted.Code, _rooms.Count);
+                    Open(client, player, "create");
                     return null;
 
                 case MatchMode.JoinRoom:
-                    Room? friend = _rooms.FindByCode(RoomCodes.Normalize(join.RoomCode));
-                    if (friend == null || friend.IsFull)
-                        return new Refusal(ConnectionErrors.RoomNotFound, "no open room for the code");
+                    Room? room = _rooms.Find(RoomIds.Normalize(join.RoomId));
+                    if (room == null)
+                        return new Refusal(ConnectionErrors.RoomNotFound, "no room with the id");
+                    if (!room.CanEnter)
+                        return new Refusal(ConnectionErrors.RoomFull, room.IsPlaying ? $"room {room.Id} is in a game" : $"room {room.Id} is full");
 
-                    return Enter(friend, client, player);
+                    Enter(room, client, player);
+                    return null;
+
+                case MatchMode.ReturnToRoom:
+                    return Return(client, join);
 
                 default:
                     return new Refusal(ConnectionErrors.UpdateRequired, $"unknown match mode {join.Mode}");
@@ -94,23 +100,42 @@ public sealed class Matchmaker
         }
     }
 
-    /// <summary>로비 연결이 끊겼다. 기다리던 방에서 뺀다(방이 비면 방과 방 코드도 사라진다). 이미 경기가 배정되었으면 할 일이 없다.</summary>
+    /// <summary>방에서 준비하거나 준비를 푼다. 방에 없거나 경기 중이면 무시한다. 두 사람이 모두 준비했으면 경기를 배정한다.</summary>
+    public void SetReady(IGameClient client, bool ready)
+    {
+        lock (_gate)
+        {
+            Room? room = _rooms.RoomOf(client);
+            RoomSeat? seat = room?.SeatOf(client);
+            if (room == null || seat == null || room.IsPlaying || seat.Ready == ready)
+                return;
+
+            seat.Ready = ready;
+            SendState(room);
+            TryStart(room);
+        }
+    }
+
+    /// <summary>로비 연결이 끊겼다. 그 자리를 비운다(방이 비면 방도 사라진다). 경기가 배정되어 이미 자리에서 떨어진 연결이면 할 일이 없다.</summary>
     public void Leave(IGameClient client)
     {
         lock (_gate)
         {
             Room? room = _rooms.RoomOf(client);
-            if (room == null)
+            RoomSeat? seat = room?.SeatOf(client);
+            if (room == null || seat == null)
                 return;
 
-            _rooms.Leave(client);
-            _logger.LogInformation("{Client} left room {Room}; {Count} rooms", client.Id, room.Id, _rooms.Count);
+            bool gone = _rooms.Vacate(room, seat);
+            _logger.LogInformation("{Client} ({Player}) left room {Room}; {Count} rooms", client.Id, seat.Player, room.Id, _rooms.Count);
+            if (!gone)
+                SendState(room);
         }
     }
 
     /// <summary>
-    /// 서버를 끌 때 부른다(배정된 경기는 GameHost.Shutdown 이 끝낸다). 더는 참가를 받지 않고,
-    /// 짝을 기다리던 사람들(빠른 대전 대기자, 방을 만든 사람)에 이유를 알리고 로비 연결을 닫는다.
+    /// 서버를 끌 때 부른다(배정된 경기는 GameHost.Shutdown 이 끝낸다). 더는 참가를 받지 않고, 방을 모두 없애며
+    /// 방에 있던 연결에는 이유를 알리고 닫는다.
     /// </summary>
     public void Shutdown()
     {
@@ -118,51 +143,158 @@ public sealed class Matchmaker
         {
             _stopping = true;
             IReadOnlyList<Room> rooms = _rooms.List();
-            int waiting = 0;
+            int closed = 0;
             foreach (Room room in rooms)
             {
+                IGameClient[] clients = room.Seats.Select(seat => seat.Client).OfType<IGameClient>().ToArray();
                 _rooms.Remove(room);
-                foreach (IGameClient member in room.Members)
+                foreach (IGameClient client in clients)
                 {
-                    member.Send(new ErrorMessage { Code = ConnectionErrors.Maintenance });
-                    member.Close("server shutdown");
-                    waiting++;
+                    client.Send(new ErrorMessage { Code = ConnectionErrors.Maintenance });
+                    client.Close("server shutdown");
+                    closed++;
                 }
             }
 
-            _logger.LogInformation("Matchmaking stopped: closed {Rooms} rooms, {Waiting} waiting connections", rooms.Count, waiting);
+            _logger.LogInformation("Rooms stopped: closed {Rooms} rooms, {Waiting} connections in them", rooms.Count, closed);
         }
     }
 
-    /// <summary>
-    /// client 를 방에 넣고, 방이 차면 경기를 배정한다(_gate 안에서). 세션을 만들 수 없으면(세션 수가 다 참) client 를 넣지 않고 거절 사유를 돌려준다.
-    /// </summary>
-    private Refusal? Enter(Room room, IGameClient client, PlayerProfile player)
+    /// <summary>client 가 첫 자리에 앉은 새 방을 만든다(_gate 안에서).</summary>
+    private void Open(IGameClient client, PlayerProfile player, string how)
     {
-        if (room.Members.Count + 1 < Room.Capacity)
-        {
-            _rooms.Join(room, client, player);
-            _logger.LogInformation("{Client} ({Player}) joined room {Room}", client.Id, player, room.Id);
-            return null;
-        }
+        Room room = _rooms.Open(client, player, _time.GetUtcNow());
+        _logger.LogInformation("{Client} ({Player}) opened room {Room} ({How}); {Count} rooms", client.Id, player, room.Id, how, _rooms.Count);
+        SendState(room);
+    }
 
-        // 먼저 들어온 사람이 Player1 이다(방은 두 자리라 지금 오는 사람이 마지막).
-        GameSessionTicket? ticket = _games.TryCreate(room.PlayerOf(room.Members[0]), player);
+    /// <summary>client 를 방의 새 자리에 앉힌다(_gate 안에서). 바뀐 상대를 보고 다시 준비하도록 모두의 준비를 푼다.</summary>
+    private void Enter(Room room, IGameClient client, PlayerProfile player)
+    {
+        _rooms.Enter(room, client, player);
+        foreach (RoomSeat seat in room.Seats)
+            seat.Ready = false;
+        _logger.LogInformation("{Client} ({Player}) entered room {Room}", client.Id, player, room.Id);
+        SendState(room);
+    }
+
+    /// <summary>방 토큰의 자리에 client 를 다시 붙인다(_gate 안에서). 그 자리에 앞 연결이 남아 있으면 넘겨받고 앞 연결을 닫는다.</summary>
+    private Refusal? Return(IGameClient client, JoinMatchMessage join)
+    {
+        Room? room = _rooms.Find(RoomIds.Normalize(join.RoomId));
+        if (room == null)
+            return new Refusal(ConnectionErrors.RoomNotFound, "no room to return to");
+
+        RoomSeat? seat = room.Seats.FirstOrDefault(candidate => candidate.Token.Matches(join.RoomToken));
+        if (seat == null)
+            return new Refusal(ConnectionErrors.RoomNotFound, $"no seat in room {room.Id} for the token");
+
+        IGameClient? previous = _rooms.Attach(room, seat, client);
+        seat.ReturnBy = null;
+        previous?.Close("replaced by a new connection");
+        _logger.LogInformation("{Client} ({Player}) returned to room {Room}", client.Id, seat.Player, room.Id);
+        SendState(room);
+        return null;
+    }
+
+    /// <summary>
+    /// 방의 두 사람이 모두 준비했으면 경기를 배정한다(_gate 안에서): 준비를 풀고, 자리마다 좌석 토큰을 보내고 로비 연결을 닫는다(자리는 남는다).
+    /// 세션을 만들 수 없으면(세션 수가 다 참) 그대로 두고 false. 다른 세션이 끝나면 다시 시도한다.
+    /// </summary>
+    private bool TryStart(Room room)
+    {
+        if (!room.IsReadyToStart)
+            return false;
+
+        GameSessionTicket? ticket = _games.TryCreate(room.Seats[0].Player, room.Seats[1].Player);
         if (ticket == null)
         {
-            return new Refusal(ConnectionErrors.ServerFull, "no room for a new session");
+            _logger.LogWarning("Room {Room} is ready but no session is free; it waits for one", room.Id);
+            return false;
         }
 
-        _rooms.Join(room, client, player);
-        _rooms.Remove(room);
+        _rooms.StartSession(room, ticket.SessionId);
         _logger.LogInformation("Room {Room} assigned to session {Session}", room.Id, ticket.SessionId);
-        for (int i = 0; i < room.Members.Count; i++)
+        for (int i = 0; i < room.Seats.Count; i++)
         {
-            IGameClient member = room.Members[i];
-            member.Send(new GameAssignedMessage { SessionId = ticket.SessionId, SessionToken = ticket.TokenOf(i == 0 ? Team.Player1 : Team.Player2) });
-            member.Close("game assigned");
+            RoomSeat seat = room.Seats[i];
+            IGameClient client = seat.Client!;
+            seat.Ready = false;
+            _rooms.Detach(seat);
+            client.Send(new GameAssignedMessage { SessionId = ticket.SessionId, SessionToken = ticket.TokenOf(i == 0 ? Team.Player1 : Team.Player2) });
+            client.Close("game assigned");
         }
 
-        return null;
+        return true;
+    }
+
+    /// <summary>
+    /// 세션이 끝났다(끝나는 세션의 잠금 안에서 온다). 그 세션의 방은 자리 주인이 돌아오기를 기다리고, 시간이 지나면 돌아오지 않은 자리를 비운다.
+    /// 세션 자리가 났으므로 준비를 마치고 기다리던 방을 시작한다.
+    /// </summary>
+    private void OnSessionEnded(string sessionId)
+    {
+        lock (_gate)
+        {
+            if (_stopping)
+                return;
+
+            Room? room = _rooms.RoomOfSession(sessionId);
+            if (room != null)
+            {
+                _rooms.EndSession(room);
+                DateTimeOffset returnBy = _time.GetUtcNow() + _options.ReturnTimeout;
+                foreach (RoomSeat seat in room.Seats.Where(seat => !seat.InRoom))
+                    seat.ReturnBy = returnBy;
+                room.ReturnTimer?.Dispose();
+                room.ReturnTimer = _time.CreateTimer(_ => VacateUnreturned(room), null, _options.ReturnTimeout, Timeout.InfiniteTimeSpan);
+                _logger.LogInformation("Session {Session} ended; room {Room} waits for its players", sessionId, room.Id);
+                SendState(room);
+            }
+
+            foreach (Room waiting in _rooms.List())
+            {
+                if (waiting.IsReadyToStart && !TryStart(waiting))
+                    break;
+            }
+        }
+    }
+
+    /// <summary>복귀 시간이 지났다(타이머 스레드). 아직 돌아오지 않은 자리를 비운다.</summary>
+    private void VacateUnreturned(Room room)
+    {
+        lock (_gate)
+        {
+            if (_rooms.Find(room.Id) != room)
+                return;
+
+            DateTimeOffset now = _time.GetUtcNow();
+            RoomSeat[] late = room.Seats.Where(seat => !seat.InRoom && seat.ReturnBy <= now).ToArray();
+            if (late.Length == 0)
+                return;
+
+            bool gone = false;
+            foreach (RoomSeat seat in late)
+            {
+                gone = _rooms.Vacate(room, seat);
+                _logger.LogInformation("{Player} did not return to room {Room}; seat freed", seat.Player, room.Id);
+            }
+
+            if (!gone)
+                SendState(room);
+        }
+    }
+
+    /// <summary>방에 있는 사람마다 그 사람 시점의 방 상태(자기 자리와 방 토큰)를 보낸다(_gate 안에서).</summary>
+    private static void SendState(Room room)
+    {
+        List<RoomMember> members = room.Seats
+            .Select(seat => new RoomMember { Nickname = seat.Player.Nickname, PlayerId = seat.Player.PlayerId, Ready = seat.Ready, InRoom = seat.InRoom })
+            .ToList();
+        for (int i = 0; i < room.Seats.Count; i++)
+        {
+            RoomSeat seat = room.Seats[i];
+            seat.Client?.Send(new RoomStateMessage { RoomId = room.Id, RoomToken = seat.Token.Value, Members = members, YourIndex = i });
+        }
     }
 }

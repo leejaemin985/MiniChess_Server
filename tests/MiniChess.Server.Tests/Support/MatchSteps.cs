@@ -7,19 +7,45 @@ using MiniChess.Protocol;
 
 namespace MiniChess.Server.Tests.Support;
 
-/// <summary>WebSocket 으로 경기를 진행하는 공용 단계: 빠른 대전으로 짝짓기와 인게임 입장, 배치, 덫 놓기, 받은 상태 읽기.</summary>
+/// <summary>WebSocket 으로 경기를 진행하는 공용 단계: 대기방에 함께 들어가 준비하기와 인게임 입장, 배치, 덫 놓기, 받은 상태 읽기.</summary>
 public static class MatchSteps
 {
     private static readonly string[] Lineup = { ChemistPiece.PieceId, ArcherPiece.PieceId, GardenerPiece.PieceId, ScythePiece.PieceId };
 
     /// <summary>참가 메시지. 닉네임은 기본으로 규칙에 맞는 값, 플레이어 키는 주지 않으면 없음(참가마다 새 PlayerId).</summary>
-    public static JoinMatchMessage Join(MatchMode mode = MatchMode.Quick, string? roomCode = null, string? nickname = "홍길동", string? playerKey = null)
+    public static JoinMatchMessage Join(
+        MatchMode mode = MatchMode.Quick, string? roomId = null, string? nickname = "홍길동", string? playerKey = null, string? roomToken = null)
     {
         return new JoinMatchMessage
         {
-            ProtocolVersion = ProtocolInfo.Version, ConfigHash = OnlineMatch.ConfigHash(), Mode = mode, RoomCode = roomCode,
+            ProtocolVersion = ProtocolInfo.Version, ConfigHash = OnlineMatch.ConfigHash(), Mode = mode, RoomId = roomId, RoomToken = roomToken,
             Nickname = nickname, PlayerKey = playerKey,
         };
+    }
+
+    /// <summary>받은 방 상태의 방으로 돌아가는 참가 메시지(방 Id 와 내 방 토큰).</summary>
+    public static JoinMatchMessage Return(JsonElement roomState) =>
+        Join(MatchMode.ReturnToRoom, roomState.GetProperty("RoomId").GetString(), roomToken: roomState.GetProperty("RoomToken").GetString());
+
+    /// <summary>
+    /// 두 로비 연결을 한 방에 넣는다. A 가 방을 만들고 B 가 그 Id 로 들어오므로 다른 테스트가 남긴 방과 섞이지 않는다(A 가 첫 자리).
+    /// join 을 주면 A 의 참가 메시지로 쓴다(방식은 방 만들기로 바꾼다). 돌려주는 값은 둘 다 들어온 뒤 각자 받은 방 상태다.
+    /// </summary>
+    public static async Task<(JsonElement A, JsonElement B)> EnterOneRoomAsync(TestClient a, TestClient b, JoinMatchMessage? join = null)
+    {
+        join ??= Join();
+        join.Mode = MatchMode.CreateRoom;
+        await a.SendAsync(join);
+        string roomId = (await a.NextAsync("RoomState")).GetProperty("RoomId").GetString()!;
+        await b.SendAsync(Join(MatchMode.JoinRoom, roomId));
+        return (await a.NextAsync("RoomState"), await b.NextAsync("RoomState"));
+    }
+
+    /// <summary>두 사람이 준비한다. 둘 다 방에 들어온 뒤에 부른다(새 사람이 들어오면 준비가 풀린다).</summary>
+    public static async Task ReadyBothAsync(TestClient a, TestClient b)
+    {
+        await a.SendAsync(new ReadyMessage { Ready = true });
+        await b.SendAsync(new ReadyMessage { Ready = true });
     }
 
     public static EnterGameMessage Enter(string sessionId, string token)
@@ -31,15 +57,15 @@ public static class MatchSteps
     }
 
     /// <summary>
-    /// 두 클라이언트를 로비에 붙여 빠른 대전으로 짝짓고, 배정받은 경기에 인게임 연결로 들어가 경기를 시작한다(팀은 서버가 정한다).
+    /// 두 클라이언트를 로비에 붙여 한 방에서 준비시키고, 배정받은 경기에 인게임 연결로 들어가 경기를 시작한다(A 가 Player1).
     /// 돌려주는 A, B 는 인게임 연결이다.
     /// </summary>
     public static async Task<(TestClient A, TestClient B, JsonElement AStart, JsonElement BStart)> StartMatchAsync(WebApplicationFactory<Program> server)
     {
         await using TestClient lobbyA = await TestClient.ConnectAsync(server);
         await using TestClient lobbyB = await TestClient.ConnectAsync(server);
-        await lobbyA.SendAsync(Join());
-        await lobbyB.SendAsync(Join());
+        await EnterOneRoomAsync(lobbyA, lobbyB);
+        await ReadyBothAsync(lobbyA, lobbyB);
         TestClient a = await EnterAssignedGameAsync(server, lobbyA);
         TestClient b = await EnterAssignedGameAsync(server, lobbyB);
 
@@ -58,12 +84,11 @@ public static class MatchSteps
         return game;
     }
 
-    /// <summary>빠른 대전에 참가하고 대기자가 될 때까지 기다린다(참가 뒤에 보낸 Ping 의 응답이 오면 참가가 처리된 것이다).</summary>
-    public static async Task WaitInQuickMatchAsync(TestClient client)
+    /// <summary>빠른 입장으로 방에 들어가고 방 상태를 받을 때까지 기다린다. 받은 방 상태를 돌려준다.</summary>
+    public static async Task<JsonElement> WaitInRoomAsync(TestClient client)
     {
         await client.SendAsync(Join());
-        await client.SendAsync(new PingMessage());
-        await client.NextAsync("Pong");
+        return await client.NextAsync("RoomState");
     }
 
     /// <summary>condition 이 참이 될 때까지 기다린다. 5초 안에 참이 되지 않으면 실패.</summary>

@@ -4,14 +4,15 @@ using MiniChess.Protocol;
 using MiniChess.Protocol.Connection;
 using MiniChess.Protocol.Requests;
 using MiniChess.Server.Game;
+using MiniChess.Server.Matches;
 using MiniChess.Server.Tests.Support;
 using static MiniChess.Server.Tests.Support.MatchSteps;
 
 namespace MiniChess.Server.Tests;
 
 /// <summary>
-/// 로비 연결(/ws): 참가 검사(버전, 설정 지문), 연결 확인, 짝짓기(빠른 대전, 친구 대련 방 코드)와 경기 배정.
-/// 짝짓기 규칙의 세부(방 목록, 퇴장, 서버 종료)는 MatchmakerTests 가 소켓 없이 본다.
+/// 로비 연결(/ws): 참가 검사(버전, 설정 지문), 연결 확인, 대기방(빠른 입장, 방 Id 로 입장), 준비와 경기 배정.
+/// 대기방 규칙의 세부(준비 풀림, 방 복귀와 복귀 시간, 퇴장, 서버 종료)는 MatchmakerTests 가 소켓 없이 본다.
 /// </summary>
 public class LobbyTests : IClassFixture<ServerFactory>
 {
@@ -65,7 +66,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
         await client.NextAsync("Pong");
     }
 
-    // 짝을 기다리는 중에 보낸 명령은 연결 오류가 아니라 그 요청의 실패(NotReady)로 답한다.
+    // 대기방에서 보낸 명령은 연결 오류가 아니라 그 요청의 실패(NotReady)로 답한다.
     [Fact]
     public async Task Command_WhileWaiting_IsAnsweredAsARequestFailure()
     {
@@ -81,41 +82,49 @@ public class LobbyTests : IClassFixture<ServerFactory>
 
     #endregion
 
-    #region Matchmaking
+    #region Rooms
 
-    // 짝지어지면 두 사람이 같은 세션의 서로 다른 좌석 토큰을 받고, 로비 연결은 닫힌다(경기는 인게임 연결로 한다).
+    // 빠른 입장은 들어갈 수 있는 방에 들어가고(없으면 만든다), 둘 다 준비하면 같은 세션의 서로 다른 좌석 토큰을 받고 로비 연결이 닫힌다.
+    // 한 사람만 준비해서는 시작하지 않는다.
     [Fact]
-    public async Task QuickMatch_AssignsBothToOneSession_AndClosesTheLobbyConnections()
+    public async Task QuickEntry_FillsARoom_AndBothReady_AssignsOneSession()
     {
         var server = _server.With();
         await using TestClient a = await TestClient.ConnectAsync(server);
         await using TestClient b = await TestClient.ConnectAsync(server);
+        JsonElement opened = await WaitInRoomAsync(a);
+        JsonElement entered = await WaitInRoomAsync(b);
+        Assert.Equal(opened.GetProperty("RoomId").GetString(), entered.GetProperty("RoomId").GetString());
+        Assert.Equal(1, entered.GetProperty("YourIndex").GetInt32());
 
-        await a.SendAsync(Join());
-        await b.SendAsync(Join());
+        await a.SendAsync(new ReadyMessage { Ready = true });
+        await a.NextAsync("RoomState");
+        JsonElement oneReady = await b.NextAsync("RoomState");
+        Assert.Equal(new[] { true, false }, oneReady.GetProperty("Members").EnumerateArray().Select(member => member.GetProperty("Ready").GetBoolean()));
+        await b.SendAsync(new ReadyMessage { Ready = true });
 
         AssertSameSession(await a.NextAsync("GameAssigned"), await b.NextAsync("GameAssigned"));
         Assert.Equal("game assigned", await a.WaitClosedAsync());
         Assert.Equal("game assigned", await b.WaitClosedAsync());
     }
 
-    // 친구 대련: 방을 만든 쪽이 받은 코드로(대소문자 무시) 참가하면 둘이 짝지어진다. 코드는 한 번 쓰면 사라진다.
+    // 만든 방에는 그 Id 로(대소문자 무시) 들어온다. 자리가 차면 그 Id 로는 더 들어올 수 없다.
     [Fact]
-    public async Task FriendRoom_JoinWithTheCode_AssignsAGame_AndTheCodeIsUsedOnce()
+    public async Task CreatedRoom_IsEnteredByItsId_UntilItIsFull()
     {
         var server = _server.With();
         await using TestClient host = await TestClient.ConnectAsync(server);
         await using TestClient guest = await TestClient.ConnectAsync(server);
         await using TestClient late = await TestClient.ConnectAsync(server);
 
-        string code = await CreateRoomAsync(host);
-        Assert.True(RoomCodes.IsValid(code));
-        await guest.SendAsync(Join(MatchMode.JoinRoom, code.ToLowerInvariant()));
+        await host.SendAsync(Join(MatchMode.CreateRoom));
+        string roomId = (await host.NextAsync("RoomState")).GetProperty("RoomId").GetString()!;
+        Assert.True(RoomIds.IsValid(roomId));
+        await guest.SendAsync(Join(MatchMode.JoinRoom, $" {roomId.ToLowerInvariant()} "));
+        Assert.Equal(roomId, (await guest.NextAsync("RoomState")).GetProperty("RoomId").GetString());
 
-        AssertSameSession(await host.NextAsync("GameAssigned"), await guest.NextAsync("GameAssigned"));
-
-        await late.SendAsync(Join(MatchMode.JoinRoom, code));
-        Assert.Equal(ConnectionErrors.RoomNotFound, await late.NextErrorAsync());
+        await late.SendAsync(Join(MatchMode.JoinRoom, roomId));
+        Assert.Equal(ConnectionErrors.RoomFull, await late.NextErrorAsync());
     }
 
     // 닉네임이 규칙에 맞지 않으면 이유를 보내고 닫는다.
@@ -131,7 +140,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
     }
 
     [Fact]
-    public async Task JoinRoom_WithAnUnknownCode_IsRejected()
+    public async Task JoinRoom_WithAnUnknownId_IsRejected()
     {
         await using TestClient client = await TestClient.ConnectAsync(_server.With());
 
@@ -140,69 +149,41 @@ public class LobbyTests : IClassFixture<ServerFactory>
         Assert.Equal(ConnectionErrors.RoomNotFound, await client.NextErrorAsync());
     }
 
-    // 방을 만든 사람이 나가면 그 코드로 참가할 수 없다(나간 사람과 짝지어지지 않는다).
+    // 방에 있던 사람이 모두 나가면 방이 사라져 그 Id 로 들어올 수 없다.
     [Fact]
-    public async Task RoomCode_IsGoneAfterTheHostLeaves()
+    public async Task RoomId_IsGoneAfterEveryoneLeaves()
     {
         var server = _server.With();
         TestClient host = await TestClient.ConnectAsync(server);
-        string code = await CreateRoomAsync(host);
+        await host.SendAsync(Join(MatchMode.CreateRoom));
+        string roomId = (await host.NextAsync("RoomState")).GetProperty("RoomId").GetString()!;
         await host.DisposeAsync();
+        await WaitUntilAsync(() => server.Services.GetRequiredService<Matchmaker>().RoomCount == 0);
         await using TestClient guest = await TestClient.ConnectAsync(server);
 
-        await guest.SendAsync(Join(MatchMode.JoinRoom, code));
+        await guest.SendAsync(Join(MatchMode.JoinRoom, roomId));
 
         Assert.Equal(ConnectionErrors.RoomNotFound, await guest.NextErrorAsync());
     }
 
-    // 빠른 대전 대기자와 방을 만든 사람은 서로 짝지어지지 않는다.
+    // 세션 수가 다 차면 준비를 마친 방은 기다리다, 다른 경기가 끝나 자리가 나면 경기를 배정받는다.
     [Fact]
-    public async Task QuickMatch_AndFriendRooms_DoNotMix()
-    {
-        var server = _server.With();
-        await using TestClient host = await TestClient.ConnectAsync(server);
-        await using TestClient quick1 = await TestClient.ConnectAsync(server);
-        await using TestClient quick2 = await TestClient.ConnectAsync(server);
-        await using TestClient guest = await TestClient.ConnectAsync(server);
-        string code = await CreateRoomAsync(host);
-
-        await quick1.SendAsync(Join(MatchMode.Quick));
-        await quick2.SendAsync(Join(MatchMode.Quick));
-        JsonElement quickGame = await quick1.NextAsync("GameAssigned");
-        AssertSameSession(quickGame, await quick2.NextAsync("GameAssigned"));
-
-        await guest.SendAsync(Join(MatchMode.JoinRoom, code));
-        JsonElement friendGame = await host.NextAsync("GameAssigned");
-        AssertSameSession(friendGame, await guest.NextAsync("GameAssigned"));
-        Assert.NotEqual(quickGame.GetProperty("SessionId").GetString(), friendGame.GetProperty("SessionId").GetString());
-    }
-
-    // 세션 수가 다 차면 새로 짝지어지는 쪽만 거절한다. 기다리던 쪽은 계속 기다리다 경기 하나가 끝나 자리가 나면 짝지어진다.
-    [Fact]
-    public async Task FullServer_RefusesTheNewcomer_AndTheWaiterKeepsWaiting()
+    public async Task FullServer_TheReadyRoomWaits_UntilAGameEnds()
     {
         var server = _server.With(game: options => options.ReconnectGrace = TimeSpan.Zero, host: options => options.MaxSessions = 1);
         var (a, b, _, _) = await StartMatchAsync(server);
         await using var _b = b;
-        await using TestClient waiter = await TestClient.ConnectAsync(server);
-        await using TestClient late = await TestClient.ConnectAsync(server);
-        await using TestClient next = await TestClient.ConnectAsync(server);
-        await WaitInQuickMatchAsync(waiter);
+        await using TestClient c = await TestClient.ConnectAsync(server);
+        await using TestClient d = await TestClient.ConnectAsync(server);
+        await EnterOneRoomAsync(c, d);
 
-        await late.SendAsync(Join());
-        Assert.Equal(ConnectionErrors.ServerFull, await late.NextErrorAsync());
+        await ReadyBothAsync(c, d);
+        await c.SendAsync(new PingMessage());
+        await c.NextAsync("Pong");
+        Assert.Equal(1, server.Services.GetRequiredService<GameHost>().Count);
 
         await a.DisposeAsync();
-        await WaitUntilAsync(() => server.Services.GetRequiredService<GameHost>().Count == 0);
-        await next.SendAsync(Join());
-        AssertSameSession(await waiter.NextAsync("GameAssigned"), await next.NextAsync("GameAssigned"));
-    }
-
-    /// <summary>방을 만들고 발급받은 코드를 돌려준다.</summary>
-    private static async Task<string> CreateRoomAsync(TestClient host)
-    {
-        await host.SendAsync(Join(MatchMode.CreateRoom));
-        return (await host.NextAsync("RoomCreated")).GetProperty("RoomCode").GetString()!;
+        AssertSameSession(await c.NextAsync("GameAssigned"), await d.NextAsync("GameAssigned"));
     }
 
     /// <summary>두 경기 배정이 같은 세션의 서로 다른 좌석 토큰인지.</summary>

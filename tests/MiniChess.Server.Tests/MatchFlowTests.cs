@@ -14,7 +14,8 @@ using static MiniChess.Server.Tests.Support.MatchSteps;
 namespace MiniChess.Server.Tests;
 
 /// <summary>
-/// 실제 WebSocket 으로 로비에서 짝지은 두 클라이언트의 경기 흐름: 명령과 결과, 요청 번호, 숨김 규칙, 잘못된 입력, 무응답 연결, 끊김, 서버 종료.
+/// 실제 WebSocket 으로 한 대기방에서 준비한 두 클라이언트의 경기 흐름: 명령과 결과, 요청 번호, 숨김 규칙, 잘못된 입력, 무응답 연결, 끊김,
+/// 경기 뒤 방 복귀와 다음 경기, 서버 종료.
 /// 세션의 시간 초과, 재접속, 코어 예외 처리는 MiniChess.Server.Game.Tests 가 소켓 없이 본다.
 /// </summary>
 public class MatchFlowTests : IClassFixture<ServerFactory>
@@ -216,8 +217,8 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
     {
         await using TestClient lobbyA = await TestClient.ConnectAsync(_server);
         await using TestClient lobbyB = await TestClient.ConnectAsync(_server);
-        await lobbyA.SendAsync(Join());
-        await lobbyB.SendAsync(Join());
+        await EnterOneRoomAsync(lobbyA, lobbyB);
+        await ReadyBothAsync(lobbyA, lobbyB);
         JsonElement assigned = await lobbyA.NextAsync("GameAssigned");
         EnterGameMessage enterA = Enter(assigned.GetProperty("SessionId").GetString()!, assigned.GetProperty("SessionToken").GetString()!);
         await using TestClient a = await TestClient.ConnectAsync(_server, ProtocolInfo.GamePath);
@@ -257,15 +258,13 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         Assert.Equal(first.GetProperty("Players").GetRawText(), firstOther.GetProperty("Players").GetRawText());
         Assert.Equal(PlayerIdOf(first), PlayerIdOf(second));
 
-        // key 로 참가한 쪽(먼저 들어감)과 키 없이 참가한 상대로 경기를 시작하고, 양쪽의 경기 시작을 돌려준다.
+        // key 로 방을 만든 쪽(먼저 들어감)과 키 없이 들어온 상대로 경기를 시작하고, 양쪽의 경기 시작을 돌려준다.
         async Task<(JsonElement Mine, JsonElement Other)> StartWithAsync(string playerKey)
         {
             await using TestClient lobbyA = await TestClient.ConnectAsync(_server);
             await using TestClient lobbyB = await TestClient.ConnectAsync(_server);
-            await lobbyA.SendAsync(Join(nickname: " 홍길동 ", playerKey: playerKey));
-            await lobbyA.SendAsync(new PingMessage());
-            await lobbyA.NextAsync("Pong");
-            await lobbyB.SendAsync(Join());
+            await EnterOneRoomAsync(lobbyA, lobbyB, Join(nickname: " 홍길동 ", playerKey: playerKey));
+            await ReadyBothAsync(lobbyA, lobbyB);
             await using TestClient a = await EnterAssignedGameAsync(_server, lobbyA);
             await using TestClient b = await EnterAssignedGameAsync(_server, lobbyB);
             return (await a.NextAsync("MatchStarted"), await b.NextAsync("MatchStarted"));
@@ -275,11 +274,48 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
             .Single(player => player.GetProperty("Team").GetString() == started.GetProperty("YourTeam").GetString()).GetProperty("PlayerId").GetString();
     }
 
+    // 경기가 끝나면 두 사람이 받은 방 토큰으로 같은 방에 돌아온다(준비는 풀린 상태). 돌아온 뒤 둘 다 준비하면 다음 경기가 시작되고,
+    // 방에 먼저 들어온 사람이 다시 Player1 이다. 먼저 돌아온 쪽은 상대가 아직 방에 없는 것을 본다.
+    [Fact]
+    public async Task AfterTheGame_BothReturnToTheRoom_AndPlayAgain()
+    {
+        var server = _server.With(game: options => options.ReconnectGrace = TimeSpan.Zero);
+        await using TestClient lobbyA = await TestClient.ConnectAsync(server);
+        await using TestClient lobbyB = await TestClient.ConnectAsync(server);
+        (JsonElement roomA, JsonElement roomB) = await EnterOneRoomAsync(lobbyA, lobbyB);
+        await ReadyBothAsync(lobbyA, lobbyB);
+        await using TestClient a = await EnterAssignedGameAsync(server, lobbyA);
+        TestClient b = await EnterAssignedGameAsync(server, lobbyB);
+        Assert.Equal("Player1", (await a.NextAsync("MatchStarted")).GetProperty("YourTeam").GetString());
+
+        await b.DisposeAsync();
+        await a.NextEventAsync("GameEndedEvent");
+        Assert.Equal("game over", await a.WaitClosedAsync());
+
+        await using TestClient backA = await TestClient.ConnectAsync(server);
+        await backA.SendAsync(Return(roomA));
+        JsonElement aloneBack = await backA.NextAsync("RoomState");
+        Assert.Equal(roomA.GetProperty("RoomId").GetString(), aloneBack.GetProperty("RoomId").GetString());
+        Assert.Equal(new[] { (true, false), (false, false) }, MembersOf(aloneBack));
+        await using TestClient backB = await TestClient.ConnectAsync(server);
+        await backB.SendAsync(Return(roomB));
+        Assert.Equal(new[] { (true, false), (true, false) }, MembersOf(await backB.NextAsync("RoomState")));
+
+        await ReadyBothAsync(backA, backB);
+        await using TestClient again = await EnterAssignedGameAsync(server, backA);
+        await using TestClient againB = await EnterAssignedGameAsync(server, backB);
+        Assert.Equal("Player1", (await again.NextAsync("MatchStarted")).GetProperty("YourTeam").GetString());
+
+        // 자리마다 (방에 있음, 준비함).
+        static (bool InRoom, bool Ready)[] MembersOf(JsonElement state) => state.GetProperty("Members").EnumerateArray()
+            .Select(member => (member.GetProperty("InRoom").GetBoolean(), member.GetProperty("Ready").GetBoolean())).ToArray();
+    }
+
     /// <summary>끊김으로 끝나는 것을 보는 테스트가 오래 기다리지 않게 재접속 유예를 줄인다.</summary>
     private static void ShortReconnectGrace(GameSessionOptions options) => options.ReconnectGrace = TimeSpan.FromMilliseconds(300);
 
     // 서버를 끄면 연결을 끊기 전에 경기를 승자 없이 무효 처리하고 서버 점검을 알린다.
-    // 짝을 기다리던 연결과 아직 첫 메시지를 보내지 않은 연결에도 알리고 닫는다.
+    // 대기방에 있던 연결과 아직 첫 메시지를 보내지 않은 연결에도 알리고 닫는다.
     [Fact]
     public async Task ServerShutdown_AbortsTheMatch_AndTellsEveryoneElse()
     {
@@ -288,7 +324,7 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         await using var _a = a;
         await using var _b = b;
         await using TestClient waiter = await TestClient.ConnectAsync(server);
-        await WaitInQuickMatchAsync(waiter);
+        await WaitInRoomAsync(waiter);
         await using TestClient silent = await TestClient.ConnectAsync(server);
         await WaitUntilAsync(() => server.Services.GetRequiredService<ConnectionRegistry>().Count == 4);
 

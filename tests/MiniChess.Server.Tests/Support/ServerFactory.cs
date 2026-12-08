@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using MiniChess.Server.Game;
+using MiniChess.Server.Matches;
 
 namespace MiniChess.Server.Tests.Support;
 
@@ -25,7 +26,7 @@ public sealed class ServerFactory : WebApplicationFactory<Program>
     /// </summary>
     public WebApplicationFactory<Program> With(
         Action<GameSessionOptions>? game = null, Action<ServerOptions>? server = null, Action<GameHostOptions>? host = null,
-        IPAddress? remoteAddress = null)
+        Action<LobbyOptions>? lobby = null, IPAddress? remoteAddress = null)
     {
         var gameOptions = new GameSessionOptions();
         game?.Invoke(gameOptions);
@@ -33,11 +34,14 @@ public sealed class ServerFactory : WebApplicationFactory<Program>
         server?.Invoke(serverOptions);
         var hostOptions = new GameHostOptions();
         host?.Invoke(hostOptions);
+        var lobbyOptions = new LobbyOptions();
+        lobby?.Invoke(lobbyOptions);
         return WithWebHostBuilder(builder => builder.ConfigureServices(services =>
         {
             services.AddSingleton(gameOptions);
             services.AddSingleton(serverOptions);
             services.AddSingleton(hostOptions);
+            services.AddSingleton(lobbyOptions);
             if (remoteAddress != null)
                 services.AddTransient<IStartupFilter>(_ => new RemoteAddressFilter(remoteAddress));
         }));

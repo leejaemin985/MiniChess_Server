@@ -20,6 +20,6 @@ public sealed class PlayerIds
             : RandomNumberGenerator.GetBytes(PlayerKeys.IdLength);
 
         // 글자 수(32)가 256 의 약수라 나머지로 골라도 치우치지 않는다.
-        return new string(bytes.Take(PlayerKeys.IdLength).Select(b => RoomCodes.Alphabet[b % RoomCodes.Alphabet.Length]).ToArray());
+        return new string(bytes.Take(PlayerKeys.IdLength).Select(b => RoomIds.Alphabet[b % RoomIds.Alphabet.Length]).ToArray());
     }
 }

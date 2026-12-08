@@ -6,7 +6,7 @@ namespace MiniChess.Server.Game;
 
 /// <summary>
 /// 서버에서 도는 인게임 세션 목록. 세션을 만들어 좌석 토큰을 내주고(TryCreate), 토큰을 가지고 들어오는 연결을 그 세션 좌석에 앉힌다(Enter).
-/// 세션은 끝나면 스스로 목록에서 빠진다. 동시에 둘 수 있는 세션 수는 GameHostOptions.MaxSessions 까지다.
+/// 세션은 끝나면 스스로 목록에서 빠지고 SessionEnded 로 알린다. 동시에 둘 수 있는 세션 수는 GameHostOptions.MaxSessions 까지다.
 /// 서버를 끌 때(Shutdown) 남은 세션을 모두 승자 없이 끝낸다. 누가 세션을 만드는지(로비, 테스트)는 모른다. 여러 스레드에서 같이 불러도 된다.
 /// </summary>
 public sealed class GameHost
@@ -39,6 +39,12 @@ public sealed class GameHost
 
     /// <summary>지금 목록에 있는 세션 수(입장을 기다리는 것 포함).</summary>
     public int Count => _sessions.Count;
+
+    /// <summary>
+    /// 세션이 끝나(경기 종료, 입장 시간 초과로 취소, 서버 종료) 목록에서 빠졌다. 값은 세션 Id 다. 세션을 만든 쪽(로비)이 듣는다.
+    /// 끝나는 세션의 잠금 안에서 부르므로 받는 쪽은 그 세션을 다시 부르지 않고 오래 붙잡지 않는다. 받는 쪽의 예외는 로그에만 남긴다.
+    /// </summary>
+    public event Action<string>? SessionEnded;
 
     /// <summary>
     /// 새 세션을 만든다(좌석마다 앉을 플레이어). 두 좌석이 GameSessionOptions.EnterTimeout 안에 들어와야 경기가 시작된다.
@@ -114,7 +120,17 @@ public sealed class GameHost
 
     private void Remove(GameSession session)
     {
-        if (_sessions.TryRemove(KeyValuePair.Create(session.Id, session)))
-            _logger.LogInformation("Session {Session} closed; {Count} sessions", session.Id, _sessions.Count);
+        if (!_sessions.TryRemove(KeyValuePair.Create(session.Id, session)))
+            return;
+
+        _logger.LogInformation("Session {Session} closed; {Count} sessions", session.Id, _sessions.Count);
+        try
+        {
+            SessionEnded?.Invoke(session.Id);
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError(exception, "Session {Session}: error while telling that it ended", session.Id);
+        }
     }
 }

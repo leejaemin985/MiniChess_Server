@@ -29,7 +29,7 @@ public sealed class ClientEntry
         _connectionLogger = connectionLogger;
     }
 
-    /// <summary>로비 연결(/ws): 참가(JoinMatch)와 짝짓기.</summary>
+    /// <summary>로비 연결(/ws): 대기방 참가(JoinMatch)와 준비.</summary>
     public Task RunLobbyAsync(WebSocket socket, IPAddress? address, CancellationToken cancellationToken) =>
         RunAsync<JoinMatchMessage>(socket, address, (connection, join) => _lobby.RunAsync(connection, join, cancellationToken), cancellationToken);
 
