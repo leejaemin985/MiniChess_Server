@@ -12,9 +12,14 @@ public static class MatchSteps
 {
     private static readonly string[] Lineup = { ChemistPiece.PieceId, ArcherPiece.PieceId, GardenerPiece.PieceId, ScythePiece.PieceId };
 
-    public static JoinMatchMessage Join(MatchMode mode = MatchMode.Quick, string? roomCode = null)
+    /// <summary>참가 메시지. 닉네임은 기본으로 규칙에 맞는 값, 플레이어 키는 주지 않으면 없음(참가마다 새 PlayerId).</summary>
+    public static JoinMatchMessage Join(MatchMode mode = MatchMode.Quick, string? roomCode = null, string? nickname = "홍길동", string? playerKey = null)
     {
-        return new JoinMatchMessage { ProtocolVersion = ProtocolInfo.Version, ConfigHash = OnlineMatch.ConfigHash(), Mode = mode, RoomCode = roomCode };
+        return new JoinMatchMessage
+        {
+            ProtocolVersion = ProtocolInfo.Version, ConfigHash = OnlineMatch.ConfigHash(), Mode = mode, RoomCode = roomCode,
+            Nickname = nickname, PlayerKey = playerKey,
+        };
     }
 
     public static EnterGameMessage Enter(string sessionId, string token)

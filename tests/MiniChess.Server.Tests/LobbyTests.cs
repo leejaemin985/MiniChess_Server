@@ -118,6 +118,18 @@ public class LobbyTests : IClassFixture<ServerFactory>
         Assert.Equal(ConnectionErrors.RoomNotFound, await late.NextErrorAsync());
     }
 
+    // 닉네임이 규칙에 맞지 않으면 이유를 보내고 닫는다.
+    [Fact]
+    public async Task InvalidNickname_IsRejected()
+    {
+        await using TestClient client = await TestClient.ConnectAsync(_server);
+
+        await client.SendAsync(Join(nickname: "홍길동!"));
+
+        Assert.Equal(ConnectionErrors.InvalidNickname, await client.NextErrorAsync());
+        await client.WaitClosedAsync();
+    }
+
     [Fact]
     public async Task JoinRoom_WithAnUnknownCode_IsRejected()
     {

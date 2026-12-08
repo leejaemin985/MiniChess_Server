@@ -41,10 +41,10 @@ public sealed class GameHost
     public int Count => _sessions.Count;
 
     /// <summary>
-    /// 새 세션을 만든다. 두 좌석이 GameSessionOptions.EnterTimeout 안에 들어와야 경기가 시작된다.
+    /// 새 세션을 만든다(좌석마다 앉을 플레이어). 두 좌석이 GameSessionOptions.EnterTimeout 안에 들어와야 경기가 시작된다.
     /// 세션 수가 GameHostOptions.MaxSessions 에 찼거나 서버를 끄는 중이면 만들지 않고 null 을 돌려준다.
     /// </summary>
-    public GameSessionTicket? TryCreate()
+    public GameSessionTicket? TryCreate(PlayerProfile player1, PlayerProfile player2)
     {
         GameSession session;
         lock (_gate)
@@ -57,7 +57,7 @@ public sealed class GameHost
                 return null;
             }
 
-            session = new GameSession(NewId(), _options, _time, _sessionLogger, Remove);
+            session = new GameSession(NewId(), player1, player2, _options, _time, _sessionLogger, Remove);
             _sessions[session.Id] = session;
         }
 

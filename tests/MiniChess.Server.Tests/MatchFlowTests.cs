@@ -209,6 +209,39 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         Assert.True((await b.NextAsync("OpponentConnection")).GetProperty("Connected").GetBoolean());
     }
 
+    // 경기 시작은 두 팀의 닉네임과 PlayerId 를 양쪽에 똑같이 보낸다. 닉네임이 같아도 ID 로 구분되고(앞뒤 공백은 잘림),
+    // 같은 플레이어 키로 다음 경기에 들어오면 같은 ID 다.
+    [Fact]
+    public async Task MatchStarted_NamesBothPlayers_AndTheSameKeyKeepsItsId()
+    {
+        string key = PlayerKeys.NewKey();
+        (JsonElement first, JsonElement firstOther) = await StartWithAsync(key);
+        (JsonElement second, _) = await StartWithAsync(key);
+
+        JsonElement[] players = first.GetProperty("Players").EnumerateArray().ToArray();
+        Assert.Equal(new[] { "홍길동", "홍길동" }, players.Select(player => player.GetProperty("Nickname").GetString()));
+        Assert.NotEqual(players[0].GetProperty("PlayerId").GetString(), players[1].GetProperty("PlayerId").GetString());
+        Assert.Equal(first.GetProperty("Players").GetRawText(), firstOther.GetProperty("Players").GetRawText());
+        Assert.Equal(PlayerIdOf(first), PlayerIdOf(second));
+
+        // key 로 참가한 쪽(먼저 들어감)과 키 없이 참가한 상대로 경기를 시작하고, 양쪽의 경기 시작을 돌려준다.
+        async Task<(JsonElement Mine, JsonElement Other)> StartWithAsync(string playerKey)
+        {
+            await using TestClient lobbyA = await TestClient.ConnectAsync(_server);
+            await using TestClient lobbyB = await TestClient.ConnectAsync(_server);
+            await lobbyA.SendAsync(Join(nickname: " 홍길동 ", playerKey: playerKey));
+            await lobbyA.SendAsync(new PingMessage());
+            await lobbyA.NextAsync("Pong");
+            await lobbyB.SendAsync(Join());
+            await using TestClient a = await EnterAssignedGameAsync(_server, lobbyA);
+            await using TestClient b = await EnterAssignedGameAsync(_server, lobbyB);
+            return (await a.NextAsync("MatchStarted"), await b.NextAsync("MatchStarted"));
+        }
+
+        static string? PlayerIdOf(JsonElement started) => started.GetProperty("Players").EnumerateArray()
+            .Single(player => player.GetProperty("Team").GetString() == started.GetProperty("YourTeam").GetString()).GetProperty("PlayerId").GetString();
+    }
+
     /// <summary>끊김으로 끝나는 것을 보는 테스트가 오래 기다리지 않게 재접속 유예를 줄인다.</summary>
     private static void ShortReconnectGrace(GameSessionOptions options) => options.ReconnectGrace = TimeSpan.FromMilliseconds(300);
 

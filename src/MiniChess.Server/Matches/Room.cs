@@ -22,6 +22,7 @@ public sealed class Room
     public const int Capacity = 2;
 
     private readonly List<IGameClient> _members = new();
+    private readonly Dictionary<IGameClient, PlayerProfile> _players = new();
 
     internal Room(string id, RoomKind kind, string? code, DateTimeOffset createdAt)
     {
@@ -45,7 +46,14 @@ public sealed class Room
 
     public bool IsFull => _members.Count >= Capacity;
 
-    internal void Add(IGameClient member) => _members.Add(member);
+    /// <summary>들어온 사람의 플레이어(닉네임, PlayerId). 경기가 배정되면 그 좌석에 넘긴다.</summary>
+    public PlayerProfile PlayerOf(IGameClient member) => _players[member];
 
-    internal bool Remove(IGameClient member) => _members.Remove(member);
+    internal void Add(IGameClient member, PlayerProfile player)
+    {
+        _members.Add(member);
+        _players.Add(member, player);
+    }
+
+    internal bool Remove(IGameClient member) => _players.Remove(member) && _members.Remove(member);
 }

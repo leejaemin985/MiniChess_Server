@@ -71,5 +71,6 @@ public class GameEntryTests : IClassFixture<ServerFactory>
         Assert.Equal(ConnectionErrors.UpdateRequired, await client.NextErrorAsync());
     }
 
-    private GameSessionTicket NewSession() => _server.Services.GetRequiredService<GameHost>().TryCreate()!;
+    private GameSessionTicket NewSession() =>
+        _server.Services.GetRequiredService<GameHost>().TryCreate(new PlayerProfile("하나", "AAAAAAAA"), new PlayerProfile("둘", "BBBBBBBB"))!;
 }

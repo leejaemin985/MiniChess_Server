@@ -21,7 +21,7 @@ public class GameSessionTests
 {
     #region Enter
 
-    // 두 좌석이 다 들어와야 경기가 시작되고, 각자 자기 팀 시점의 상태와 배치 남은 시간을 받는다.
+    // 두 좌석이 다 들어와야 경기가 시작되고, 각자 자기 팀 시점의 상태와 배치 남은 시간, 두 팀의 플레이어(닉네임, PlayerId)를 받는다.
     [Fact]
     public void BothSeatsEntered_StartsTheMatch_WithEachTeamsView()
     {
@@ -37,6 +37,9 @@ public class GameSessionTests
             Assert.Equal(team, started.YourTeam);
             Assert.Equal(team, started.Snapshot.Viewer);
             Assert.Equal((int)session.Options.SetupTime.TotalMilliseconds, started.TurnTimeLeftMs);
+            Assert.Equal(
+                new[] { (Team.Player1, TestSession.Player1.Nickname, TestSession.Player1.PlayerId), (Team.Player2, TestSession.Player2.Nickname, TestSession.Player2.PlayerId) },
+                started.Players.Select(player => (player.Team, player.Nickname, player.PlayerId)));
         }
     }
 
@@ -251,6 +254,7 @@ public class GameSessionTests
         MatchStartedMessage resync = Assert.IsType<MatchStartedMessage>(Assert.Single(back.Received));
         Assert.Equal(Team.Player1, resync.YourTeam);
         Assert.Equal(session.P2.Snapshot.TurnNumber, resync.Snapshot.TurnNumber);
+        Assert.Equal(TestSession.Player2.PlayerId, resync.Players.Single(player => player.Team == Team.Player2).PlayerId);
         Assert.True(Assert.IsType<OpponentConnectionMessage>(session.P2.Received[^1]).Connected);
         await seat.HandleAsync(new EndTurnMessage { RequestId = 1, TurnNumber = resync.Snapshot.TurnNumber });
         Assert.Equal(1, back.Last<CommandResultMessage>().RequestId);

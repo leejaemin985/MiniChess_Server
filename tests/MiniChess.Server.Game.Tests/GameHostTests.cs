@@ -17,14 +17,14 @@ public class GameHostTests
         var first = new TestSession(options => options.ReconnectGrace = TimeSpan.Zero, host: options => options.MaxSessions = 2);
         first.Another();
 
-        Assert.Null(first.Host.TryCreate());
+        Assert.Null(first.TryCreate());
         Assert.Equal(2, first.Host.Count);
 
         first.EnterBoth();
         await first.SeatOf(Team.Player1).LeaveAsync();
 
         Assert.Equal(1, first.Host.Count);
-        Assert.NotNull(first.Host.TryCreate());
+        Assert.NotNull(first.TryCreate());
     }
 
     // 서버를 끄면 경기 중인 세션(배치 단계 포함)은 승자 없이 무효 처리되고, 입장을 기다리던 세션은 취소된다.
@@ -53,7 +53,7 @@ public class GameHostTests
         Assert.Equal(ConnectionErrors.Maintenance, waiting.P1.Last<ErrorMessage>().Code);
         Assert.NotNull(waiting.P1.ClosedWith);
         Assert.Equal(0, battle.Host.Count);
-        Assert.Null(battle.Host.TryCreate());
+        Assert.Null(battle.TryCreate());
         Assert.DoesNotContain(battle.Logs.Messages, message => message.Contains("replay="));
     }
 
@@ -68,7 +68,7 @@ public class GameHostTests
         TestSession[] sessions = others.Prepend(host).ToArray();
         Assert.Equal(count, host.Host.Count);
         Assert.Equal(count, sessions.Select(session => session.Ticket.SessionId).Distinct().Count());
-        Assert.Null(host.Host.TryCreate());
+        Assert.Null(host.TryCreate());
 
         await Task.WhenAll(sessions.Select(session => Task.Run(() => session.EnterBoth().PlaceBothAsync())));
 

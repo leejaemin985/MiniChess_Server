@@ -25,14 +25,14 @@ public sealed class RoomRegistry
     /// <summary>만든 차례대로의 방들(지금 목록의 복사본).</summary>
     public IReadOnlyList<Room> List() => _rooms.ToList();
 
-    /// <summary>host 가 들어 있는 새 방을 만든다. 친구 대련 방이면 쓰이지 않는 방 코드를 발급한다.</summary>
-    public Room Open(RoomKind kind, IGameClient host, DateTimeOffset now)
+    /// <summary>host(그 플레이어)가 들어 있는 새 방을 만든다. 친구 대련 방이면 쓰이지 않는 방 코드를 발급한다.</summary>
+    public Room Open(RoomKind kind, IGameClient host, PlayerProfile player, DateTimeOffset now)
     {
         var room = new Room(Guid.NewGuid().ToString("N")[..IdLength], kind, kind == RoomKind.Friend ? NewCode() : null, now);
         _rooms.Add(room);
         if (room.Code != null)
             _byCode.Add(room.Code, room);
-        Join(room, host);
+        Join(room, host, player);
         return room;
     }
 
@@ -45,9 +45,9 @@ public sealed class RoomRegistry
     /// <summary>member 가 들어 있는 방. 없으면 null.</summary>
     public Room? RoomOf(IGameClient member) => _byMember.GetValueOrDefault(member);
 
-    public void Join(Room room, IGameClient member)
+    public void Join(Room room, IGameClient member, PlayerProfile player)
     {
-        room.Add(member);
+        room.Add(member, player);
         _byMember.Add(member, room);
     }
 

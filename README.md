@@ -31,18 +31,20 @@
 | `src/MiniChess.Server/Matches/Lobby.cs` | 로비 연결 하나의 수명(첫 메시지 검사 뒤): 짝짓기 → 기다리며 Ping 응답 → 퇴장 |
 | `src/MiniChess.Server/Matches/Matchmaker.cs` | 짝짓기 규칙. 방을 찾거나 만들고, 방이 차면 세션을 만들어 `GameAssigned` 를 보내고 로비 연결을 닫는다. 서버를 끌 때 기다리던 연결을 닫는다 |
 | `src/MiniChess.Server/Matches/RoomRegistry.cs` | 서버의 방 목록(기다리는 방). 방 코드, 사람, 종류로 찾는다. 방 코드 발급 |
+| `src/MiniChess.Server/Matches/PlayerIds.cs` | PlayerId 계산: 클라이언트의 플레이어 키를 서버 비밀값(켤 때마다 새로 만듦)으로 HMAC. 저장하는 것은 없다 |
 | `src/MiniChess.Server/Matches/Room.cs` | 방 하나(종류, 방 코드, 들어온 사람)와 방 종류(`RoomKind`) |
 | `src/MiniChess.Server.Game/GameHost.cs` | 도는 세션 목록. 세션을 만들어 좌석 토큰을 내주고(`TryCreate`, 세션 수 제한), 토큰으로 들어오는 연결을 좌석에 앉힌다(`Enter`). 서버를 끌 때 남은 세션을 끝낸다(`Shutdown`) |
 | `src/MiniChess.Server.Game/GameHostOptions.cs` | 세션 목록 운영 설정(동시 세션 수) |
 | `src/MiniChess.Server.Game/GameSession.cs` | 경기 하나. 입장, 명령, 시간 초과, 끊김과 재접속, 서버 종료를 잠금으로 하나씩 처리하고 팀마다 시점을 걸러 보낸다 |
 | `src/MiniChess.Server.Game/GameSeat.cs` | 좌석 손잡이(`GameSeat`), 입장 결과, 세션 표(`GameSessionTicket`: 세션 Id 와 좌석별 토큰) |
 | `src/MiniChess.Server.Game/Refusal.cs` | 거절(클라이언트에 보낼 연결 오류 코드와 로그용 설명) |
+| `src/MiniChess.Server.Game/PlayerProfile.cs` | 좌석에 앉을 플레이어(닉네임, PlayerId). 세션이 경기 시작 메시지로 양쪽에 알린다 |
 | `src/MiniChess.Server.Game/SessionToken.cs` | 좌석 토큰(256비트 난수, 일정 시간 비교) |
 | `src/MiniChess.Server.Game/GameSessionOptions.cs` | 시간 제한(턴, 배치, 입장, 재접속 유예)과 경기 생성. 입장과 재접속 유예는 운영 설정, 턴과 배치는 Protocol 의 확정 값(테스트에서만 바꾼다) |
 | `src/MiniChess.Server.Game/MatchRecord.cs` | 재현 기록(시드 + 상태를 바꾼 일의 순서)과 다시 진행(`Replay`) |
 | `src/MiniChess.Server.Game/IGameClient.cs` | 세션이 아는 연결의 모양(보내기, 닫기) |
 | `tests/MiniChess.Server.Game.Tests/` | 인게임 단위 테스트. 가짜 연결(`FakeClient`)과 가짜 시계(`FakeTimeProvider`)로 소켓과 실제 대기 없이 돈다. `GameSessionTests`(세션 하나), `GameHostTests`(세션 수 제한, 서버 종료, 여러 세션 동시 진행) |
-| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `ClientEntryTests`(연결 수 제한, 첫 메시지 제한 시간, `/status`), `LobbyTests`(참가 검사, 짝짓기와 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(로비 → 인게임 연결로 경기 흐름, 재접속, 서버 종료). 소켓 없는 단위 테스트: `ConnectionRegistryTests`(연결 수 제한 규칙), `MatchmakerTests`(짝짓기 규칙), `PlayerConnectionTests`(보내기 큐, 로그의 토큰 가림). 테스트 서버는 보낸 쪽 주소가 없으므로, 주소가 필요한 테스트는 `ServerFactory.With(remoteAddress:)` 로 정한다 |
+| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `ClientEntryTests`(연결 수 제한, 첫 메시지 제한 시간, `/status`), `LobbyTests`(참가 검사, 닉네임, 짝짓기와 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(로비 → 인게임 연결로 경기 흐름, 재접속, 서버 종료). 소켓 없는 단위 테스트: `ConnectionRegistryTests`(연결 수 제한 규칙), `MatchmakerTests`(짝짓기 규칙, 닉네임 검사, PlayerId), `PlayerConnectionTests`(보내기 큐, 로그의 토큰과 키 가림). 테스트 서버는 보낸 쪽 주소가 없으므로, 주소가 필요한 테스트는 `ServerFactory.With(remoteAddress:)` 로 정한다 |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 |
 | `StartServer.bat` | 같은 네트워크(LAN)에서 열기. 포트 5055, 주소 `ws://<이 PC IP>:5055/ws` |
 
@@ -53,7 +55,7 @@
 
 1. **경기 상태는 `GameSession` 만 바꾸고, 잠금(`_lock`) 안에서 한 번에 하나씩 바꾼다.** 입장, 명령, 시간 초과, 끊김이 동시에 와도 차례로 처리된다. 잠금 안에서는 네트워크를 기다리지 않는다(`IGameClient.Send` 는 큐에 넣기만 한다).
 2. **인게임(`MiniChess.Server.Game`)은 로비와 호스트를 모른다.** 이 라이브러리는 Core 만 참조한다. 연결은 `IGameClient`, 시간은 `TimeProvider` 로만 다룬다. 밖에서는 `GameHost` 와 `GameSeat` 으로만 세션을 다룬다.
-3. **좌석에는 토큰으로만 들어간다.** 토큰을 가진 연결이 그 좌석(팀)의 주인이다. 토큰은 배정받은 사람에게만 보낸다(`GameAssigned`). 토큰 값은 로그에 남기지 않는다(`SessionToken`, `GameSessionTicket` 의 `ToString` 은 값을 숨기고, 연결의 메시지 본문 Debug 로그도 토큰 값을 가린다).
+3. **좌석에는 토큰으로만 들어간다.** 토큰을 가진 연결이 그 좌석(팀)의 주인이다. 토큰은 배정받은 사람에게만 보낸다(`GameAssigned`). 토큰 값은 로그에 남기지 않는다(`SessionToken`, `GameSessionTicket` 의 `ToString` 은 값을 숨기고, 연결의 메시지 본문 Debug 로그도 토큰 값을 가린다). 참가 메시지의 플레이어 키(`PlayerKey`)도 같은 비밀이라 Debug 로그에서 가린다.
 4. **코어 예외는 경기 무효로 바꾼다.** 경기를 바꾸는 코어 호출은 `Guard` 안에서, 시점(스냅샷, 이벤트) 만들기는 `SendViews` 안에서 한다. 새 진입점을 만들어도 이 둘을 거치게 한다. 무효 처리하면 로그에 재현 기록이 남는다(4장).
 5. **경기를 바꾸는 일은 모두 `MatchRecord.Run` 경로로 실행하고 재현 기록에 넣는다.** 서버가 시간 초과로 대신 하는 일(턴 종료, 무작위 배치)도 그 팀의 명령으로 낸다. 그래서 `Replay` 가 서버와 같은 경기를 만든다.
 6. **각 연결에는 자기 팀 시점만 보낸다.** 스냅샷은 `GetSnapshot(team)`, 이벤트는 `GetVisibleEvents(team, events)`. 상대 덫, 포격 조준 칸, 배치 단계의 상대 배치는 빠진다(숨김 규칙은 Core 의 `GameVisibility`, `GameProjection`).
@@ -78,6 +80,7 @@ WebSocket 접속 → 연결(`PlayerConnection`)로 감쌈 → 연결 목록에 �
 - **빠른 대전**(`MatchMode.Quick`): 자리가 남은 빠른 대전 방에 들어가고, 없으면 새 방을 만들어 기다린다.
 - **친구 대련**: 방 만들기(`CreateRoom`)는 친구 대련 방을 만들어 방 코드를 `RoomCreatedMessage` 로 알려 주고 기다린다. 방 참가(`JoinRoom`)는 그 코드의 방에 들어간다. 없는 코드면 거절한다. 코드는 암호학적 난수로 만들고 형식은 Protocol 의 `RoomCodes` 다.
 - 두 종류는 서로 섞이지 않는다. 방 목록을 보여 주는 기능은 아직 없다.
+- **닉네임과 PlayerId**: 계정은 없다. 참가할 때 닉네임을 검사하고(`Nicknames`, 맞지 않으면 `InvalidNickname`), 플레이어 키로 PlayerId 를 정한다(`PlayerIds`). 같은 키면 서버를 다시 켜기 전까지 같은 ID 이고, 키가 없거나 틀리면 이번 참가에만 쓰는 ID 다. 둘은 방에서 기다리다 세션의 좌석으로 넘어가고(`PlayerProfile`), 세션이 `MatchStarted` 의 `Players` 로 양쪽에 알린다.
 - **경기 배정**: 방이 차면 `GameHost.TryCreate` 로 세션을 만들고, 먼저 들어온 사람부터 Player1, Player2 좌석 토큰을 `GameAssignedMessage` 로 보낸 뒤 로비 연결을 닫는다. 방은 목록에서 빠진다(경기가 끝나도 방으로 돌아가지 않는다).
 - **서버가 가득 참**: 세션 수가 `MaxSessions` 에 차서 세션을 만들 수 없으면 새로 온 쪽만 `ServerFull` 로 거절하고 방에 넣지 않는다. 기다리던 방과 사람은 그대로 남아, 경기 하나가 끝나 자리가 나면 다음 참가자와 짝지어진다.
 - **배정 뒤 들어오지 않음**: 짝지어지는 순간 한쪽이 끊겼거나 인게임 연결을 열지 못하면, 들어온 쪽은 `EnterTimeout` 동안 기다린 뒤 `MatchCancelled` 를 받는다.
@@ -114,6 +117,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `ServerFull` | `ConnectionRegistry`(`MaxConnections`), `Matchmaker`(`MaxSessions`) | 닫음 |
 | `TooManyConnections` | `ConnectionRegistry`(`MaxConnectionsPerAddress`) | 닫음 |
 | `Maintenance` | 서버 종료 세 단계 모두, 종료 중에 온 접속과 참가 | 닫음 |
+| `InvalidNickname` | `Matchmaker`(닉네임이 `Nicknames` 규칙에 맞지 않음) | 닫음 |
 | `RoomNotFound` | `Matchmaker`(방 참가) | 닫음 |
 | `EntryDenied` | `GameHost.Enter`, `GameSession.Enter`(없는 세션, 끝난 경기, 맞지 않는 토큰) | 닫음 |
 | `MatchCancelled` | `GameSession`(`EnterTimeout` 안에 다 들어오지 않음) | 닫음 |
@@ -149,7 +153,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 ## 4. 로그와 재현
 
-- 한 줄 로그에 접속/끊김, 방 만들기와 들어가기(그때 기다리는 방 수), 경기 배정, 세션 생성과 종료(그때 도는 세션 수), 입장, 명령 결과, 시간 초과, 서버 종료가 남는다. 세션 수가 다 차서 거절하면 경고(`Session refused: ...`), 연결을 거절하면 경고(`rejected: {코드} ({이유})`)가 남는다. 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다(좌석 토큰 값은 가려진다).
+- 한 줄 로그에 접속/끊김, 방 만들기와 들어가기(그때 기다리는 방 수), 경기 배정, 세션 생성과 종료(그때 도는 세션 수), 입장, 명령 결과, 시간 초과, 서버 종료가 남는다. 세션 수가 다 차서 거절하면 경고(`Session refused: ...`), 연결을 거절하면 경고(`rejected: {코드} ({이유})`)가 남는다. 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다(좌석 토큰과 플레이어 키 값은 가려진다). 참가, 방, 세션 생성과 입장 줄에는 플레이어가 `닉네임#PlayerId` 로 남는다(둘 다 공개 값).
 - 무효 처리하면 오류 로그에 `seed=... replay={...}` 가 남는다. `replay` 값을 `MatchRecord.Replay(json, GameSessionOptions.CreateGame)`(기본 `OnlineMatch.Create`)에 넣으면 같은 경기를 같은 순서로 다시 진행해 같은 예외를 낸다. 테스트로 옮겨 원인을 찾는다(`GameSessionTests.CoreException_AbortsTheMatch_AndLogsAReplayThatReproducesIt` 참고).
 - 통합 테스트(`ServerFactory`)는 경고 이상만 로그에 남긴다. 거절 테스트의 경고 몇 줄은 정상이다.
 

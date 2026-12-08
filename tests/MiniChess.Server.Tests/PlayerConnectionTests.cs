@@ -67,6 +67,22 @@ public class PlayerConnectionTests
         Assert.DoesNotContain(logs.Messages, message => message.Contains("secret-token"));
     }
 
+    // 받은 참가 메시지의 플레이어 키도 Debug 로그에 남지 않는다(닉네임은 남는다).
+    [Fact]
+    public async Task DebugLog_HidesPlayerKeys()
+    {
+        var logs = new ListLogger();
+        var socket = new SlowSocket(TimeSpan.Zero);
+        string key = PlayerKeys.NewKey();
+        socket.Incoming.Enqueue(ProtocolJson.Encode(new JoinMatchMessage { Nickname = "홍길동", PlayerKey = key }));
+        var connection = new PlayerConnection(socket, logs, new ServerOptions());
+
+        Assert.NotNull(await connection.ReceiveAsync(CancellationToken.None));
+
+        Assert.Contains(logs.Messages, message => message.Contains("JoinMatch") && message.Contains("홍길동"));
+        Assert.DoesNotContain(logs.Messages, message => message.Contains(key));
+    }
+
     /// <summary>모든 수준의 로그 문장을 모은다.</summary>
     private sealed class ListLogger : ILogger<PlayerConnection>
     {
@@ -126,8 +142,17 @@ public class PlayerConnectionTests
         public override Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken) =>
             CloseOutputAsync(closeStatus, statusDescription, cancellationToken);
 
-        public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken) =>
-            throw new NotSupportedException();
+        /// <summary>받을 메시지(한 번에 한 메시지 전체). 비었으면 받기를 지원하지 않는다.</summary>
+        public Queue<string> Incoming { get; } = new();
+
+        public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
+        {
+            if (!Incoming.TryDequeue(out string? text))
+                throw new NotSupportedException();
+
+            int count = Encoding.UTF8.GetBytes(text, buffer);
+            return Task.FromResult(new WebSocketReceiveResult(count, WebSocketMessageType.Text, true));
+        }
 
         public override void Dispose()
         {

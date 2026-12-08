@@ -23,8 +23,8 @@ public sealed class PlayerConnection : IGameClient
     /// <summary>보내지 못하고 쌓인 메시지가 이만큼이면 상대가 받지 않는 것으로 보고 끊는다.</summary>
     private const int MaxQueuedMessages = 256;
 
-    /// <summary>메시지 본문 안의 좌석 토큰 값. 로그에 남기지 않는다.</summary>
-    private static readonly Regex TokenValue = new("\"SessionToken\"\\s*:\\s*\"[^\"]*\"", RegexOptions.Compiled);
+    /// <summary>메시지 본문 안의 비밀 값(좌석 토큰, 플레이어 키). 로그에 남기지 않는다.</summary>
+    private static readonly Regex SecretValue = new("\"(SessionToken|PlayerKey)\"\\s*:\\s*\"[^\"]*\"", RegexOptions.Compiled);
 
     private readonly WebSocket _socket;
     private readonly ILogger _logger;
@@ -191,10 +191,10 @@ public sealed class PlayerConnection : IGameClient
         _socket.Abort();
     }
 
-    /// <summary>로그에 남길 메시지 본문: 좌석 토큰 값(GameAssigned, EnterGame)을 가리고 길면 자른다.</summary>
+    /// <summary>로그에 남길 메시지 본문: 좌석 토큰(GameAssigned, EnterGame)과 플레이어 키(JoinMatch) 값을 가리고 길면 자른다.</summary>
     private static string ForLog(string json)
     {
-        string text = TokenValue.Replace(json, "\"SessionToken\":\"(hidden)\"");
+        string text = SecretValue.Replace(json, "\"$1\":\"(hidden)\"");
         return text.Length <= MaxLoggedChars ? text : text[..MaxLoggedChars] + $"... ({text.Length} chars)";
     }
 }

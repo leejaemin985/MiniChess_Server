@@ -14,6 +14,11 @@ internal sealed class TestSession
 {
     private static readonly string[] Lineup = { ChemistPiece.PieceId, ArcherPiece.PieceId, GardenerPiece.PieceId, ScythePiece.PieceId };
 
+    /// <summary>세션마다 앉히는 플레이어. 닉네임이 겹쳐도 PlayerId 로 구분된다.</summary>
+    public static readonly PlayerProfile Player1 = new("홍길동", "AAAAAAAA");
+
+    public static readonly PlayerProfile Player2 = new("홍길동", "BBBBBBBB");
+
     public TestSession(Action<GameSessionOptions>? configure = null, Action<GameHostOptions>? host = null)
     {
         Time = new FakeTimeProvider();
@@ -107,5 +112,8 @@ internal sealed class TestSession
         };
     }
 
-    private GameSessionTicket NewTicket() => Host.TryCreate() ?? throw new InvalidOperationException("세션을 만들지 못함(호스트가 다 참)");
+    /// <summary>같은 호스트에 세션을 하나 더 만들어 본다(다 찼으면 null).</summary>
+    public GameSessionTicket? TryCreate() => Host.TryCreate(Player1, Player2);
+
+    private GameSessionTicket NewTicket() => TryCreate() ?? throw new InvalidOperationException("세션을 만들지 못함(호스트가 다 참)");
 }

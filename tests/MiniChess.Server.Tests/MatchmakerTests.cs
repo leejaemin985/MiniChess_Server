@@ -33,10 +33,10 @@ public class MatchmakerTests
         var first = new FakeClient("first");
         var second = new FakeClient("second");
 
-        Assert.Null(_matchmaker.Join(first, MatchMode.Quick, null));
+        Assert.Null(Join(_matchmaker, first, MatchMode.Quick, null));
         Assert.Empty(first.Received);
         Assert.Equal(1, _matchmaker.RoomCount);
-        Assert.Null(_matchmaker.Join(second, MatchMode.Quick, null));
+        Assert.Null(Join(_matchmaker, second, MatchMode.Quick, null));
 
         Assert.Equal(Team.Player1, SeatOf(first));
         Assert.Equal(Team.Player2, SeatOf(second));
@@ -54,16 +54,16 @@ public class MatchmakerTests
         var quick = new FakeClient("quick");
         var guest = new FakeClient("guest");
 
-        _matchmaker.Join(host, MatchMode.CreateRoom, null);
+        Join(_matchmaker, host, MatchMode.CreateRoom, null);
         string code = host.Last<RoomCreatedMessage>().RoomCode;
-        _matchmaker.Join(quick, MatchMode.Quick, null);
+        Join(_matchmaker, quick, MatchMode.Quick, null);
         Assert.Equal(2, _matchmaker.RoomCount);
-        Assert.Null(_matchmaker.Join(guest, MatchMode.JoinRoom, $" {code.ToLowerInvariant()} "));
+        Assert.Null(Join(_matchmaker, guest, MatchMode.JoinRoom, $" {code.ToLowerInvariant()} "));
 
         Assert.Equal(host.Last<GameAssignedMessage>().SessionId, guest.Last<GameAssignedMessage>().SessionId);
         Assert.Empty(quick.Received);
         Assert.Equal(1, _matchmaker.RoomCount);
-        Assert.Equal(ConnectionErrors.RoomNotFound, _matchmaker.Join(new FakeClient("late"), MatchMode.JoinRoom, code)?.Code);
+        Assert.Equal(ConnectionErrors.RoomNotFound, Join(_matchmaker, new FakeClient("late"), MatchMode.JoinRoom, code)?.Code);
     }
 
     // 세션 수가 다 차면 새로 온 쪽만 거절하고, 먼저 기다리던 사람은 닫지 않고 방에 그대로 둔다.
@@ -72,9 +72,9 @@ public class MatchmakerTests
     {
         (_, Matchmaker full) = Create(maxSessions: 0);
         var waiter = new FakeClient("waiter");
-        full.Join(waiter, MatchMode.Quick, null);
+        Join(full, waiter, MatchMode.Quick, null);
 
-        Assert.Equal(ConnectionErrors.ServerFull, full.Join(new FakeClient("newcomer"), MatchMode.Quick, null)?.Code);
+        Assert.Equal(ConnectionErrors.ServerFull, Join(full, new FakeClient("newcomer"), MatchMode.Quick, null)?.Code);
 
         Assert.Null(waiter.ClosedWith);
         Assert.Empty(waiter.Received);
@@ -89,8 +89,8 @@ public class MatchmakerTests
     {
         var waiter = new FakeClient("waiter");
         var host = new FakeClient("host");
-        _matchmaker.Join(waiter, MatchMode.Quick, null);
-        _matchmaker.Join(host, MatchMode.CreateRoom, null);
+        Join(_matchmaker, waiter, MatchMode.Quick, null);
+        Join(_matchmaker, host, MatchMode.CreateRoom, null);
         string code = host.Last<RoomCreatedMessage>().RoomCode;
 
         _matchmaker.Leave(waiter);
@@ -98,9 +98,9 @@ public class MatchmakerTests
 
         Assert.Equal(0, _matchmaker.RoomCount);
         var next = new FakeClient("next");
-        _matchmaker.Join(next, MatchMode.Quick, null);
+        Join(_matchmaker, next, MatchMode.Quick, null);
         Assert.Empty(next.Received);
-        Assert.Equal(ConnectionErrors.RoomNotFound, _matchmaker.Join(new FakeClient("guest"), MatchMode.JoinRoom, code)?.Code);
+        Assert.Equal(ConnectionErrors.RoomNotFound, Join(_matchmaker, new FakeClient("guest"), MatchMode.JoinRoom, code)?.Code);
     }
 
     // 서버를 끄면 기다리던 사람들에게 서버 점검을 알리고 닫는다. 그 뒤의 참가는 거절한다.
@@ -109,8 +109,8 @@ public class MatchmakerTests
     {
         var waiter = new FakeClient("waiter");
         var host = new FakeClient("host");
-        _matchmaker.Join(waiter, MatchMode.Quick, null);
-        _matchmaker.Join(host, MatchMode.CreateRoom, null);
+        Join(_matchmaker, waiter, MatchMode.Quick, null);
+        Join(_matchmaker, host, MatchMode.CreateRoom, null);
 
         _matchmaker.Shutdown();
 
@@ -121,8 +121,43 @@ public class MatchmakerTests
         }
 
         Assert.Equal(0, _matchmaker.RoomCount);
-        Assert.Equal(ConnectionErrors.Maintenance, _matchmaker.Join(new FakeClient("late"), MatchMode.Quick, null)?.Code);
+        Assert.Equal(ConnectionErrors.Maintenance, Join(_matchmaker, new FakeClient("late"), MatchMode.Quick, null)?.Code);
     }
+
+    // 닉네임이 규칙에 맞지 않으면 거절하고 방에 넣지 않는다.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("가")]
+    [InlineData("홍 길동")]
+    [InlineData("name_1")]
+    public void InvalidNickname_IsRefused_AndNotPlacedInARoom(string? nickname)
+    {
+        Refusal? refusal = _matchmaker.Join(new FakeClient("bad"), new JoinMatchMessage { Mode = MatchMode.Quick, Nickname = nickname });
+
+        Assert.Equal(ConnectionErrors.InvalidNickname, refusal?.Code);
+        Assert.Equal(0, _matchmaker.RoomCount);
+    }
+
+    // 같은 키면 같은 PlayerId, 다른 키면 다른 ID 다. 키가 없거나 형식이 틀리면 참가마다 새 ID 다.
+    // 서버 비밀값이 바뀌면(서버를 다시 켬) 같은 키도 다른 ID 가 된다. ID 는 방 코드 글자로 8자다.
+    [Fact]
+    public void PlayerId_FollowsTheKey()
+    {
+        var ids = new PlayerIds();
+        string key = PlayerKeys.NewKey();
+        string id = ids.IdOf(key);
+
+        Assert.Equal(id, ids.IdOf(key));
+        Assert.NotEqual(id, ids.IdOf(PlayerKeys.NewKey()));
+        Assert.NotEqual(ids.IdOf(null), ids.IdOf(null));
+        Assert.NotEqual(ids.IdOf("not-a-key"), ids.IdOf("not-a-key"));
+        Assert.NotEqual(id, new PlayerIds().IdOf(key));
+        Assert.All(new[] { id, ids.IdOf(null) }, value => Assert.True(value.Length == PlayerKeys.IdLength && value.All(c => RoomCodes.Alphabet.Contains(c)), value));
+    }
+
+    /// <summary>그 방식으로 참가한다(닉네임은 규칙에 맞는 값).</summary>
+    private static Refusal? Join(Matchmaker matchmaker, IGameClient client, MatchMode mode, string? roomCode) =>
+        matchmaker.Join(client, new JoinMatchMessage { Mode = mode, RoomCode = roomCode, Nickname = "홍길동" });
 
     /// <summary>client 가 배정받은 토큰으로 들어간 좌석의 팀.</summary>
     private Team SeatOf(FakeClient client)

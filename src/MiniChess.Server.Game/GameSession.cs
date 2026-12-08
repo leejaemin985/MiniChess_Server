@@ -47,6 +47,9 @@ internal sealed class GameSession
         public required Team Team { get; init; }
         public required SessionToken Token { get; init; }
 
+        /// <summary>이 좌석에 앉을 플레이어. 세션을 만들 때 정해지고 바뀌지 않는다(재접속해도 같다).</summary>
+        public required PlayerProfile Player { get; init; }
+
         /// <summary>지금 이 좌석에 앉은 연결. 아직 들어오지 않았거나 끊겼으면 null.</summary>
         public IGameClient? Client { get; set; }
 
@@ -92,7 +95,8 @@ internal sealed class GameSession
     private ITimer? _turnTimer;
     private ITimer? _enterTimer;
 
-    public GameSession(string id, GameSessionOptions options, TimeProvider time, ILogger logger, Action<GameSession> onEnded)
+    public GameSession(
+        string id, PlayerProfile player1, PlayerProfile player2, GameSessionOptions options, TimeProvider time, ILogger logger, Action<GameSession> onEnded)
     {
         Id = id;
         _options = options;
@@ -101,8 +105,8 @@ internal sealed class GameSession
         _onEnded = onEnded;
         _seats = new[]
         {
-            new Seat { Team = Team.Player1, Token = SessionToken.New() },
-            new Seat { Team = Team.Player2, Token = SessionToken.New() },
+            new Seat { Team = Team.Player1, Token = SessionToken.New(), Player = player1 },
+            new Seat { Team = Team.Player2, Token = SessionToken.New(), Player = player2 },
         };
 
         // 시드와 명령 순서만 있으면 경기를 그대로 재현할 수 있다. 시드는 클라이언트에 보내지 않는다(무작위 결과를 미리 알 수 있다).
@@ -111,7 +115,7 @@ internal sealed class GameSession
         _placementRandom = new SeededRandomSource(GameRandom.NewSeed());
         _record = new MatchRecord(seed);
         _enterTimer = time.CreateTimer(_ => Fire(OnEnterTimeoutAsync, "enter timeout"), null, options.EnterTimeout, Timeout.InfiniteTimeSpan);
-        _logger.LogInformation("Session {Session} created: seed={Seed}", Id, seed);
+        _logger.LogInformation("Session {Session} created: seed={Seed}, {Player1} vs {Player2}", Id, seed, player1, player2);
     }
 
     public string Id { get; }
@@ -145,7 +149,7 @@ internal sealed class GameSession
             seat.Client = client;
             seat.LastRequestId = 0;
             seat.LastResult = null;
-            _logger.LogInformation("Session {Session}: {Client} entered as {Team}", Id, client.Id, seat.Team);
+            _logger.LogInformation("Session {Session}: {Client} entered as {Team} ({Player})", Id, client.Id, seat.Team, seat.Player);
 
             if (_state == GameSessionState.WaitingForPlayers)
             {
@@ -298,7 +302,13 @@ internal sealed class GameSession
 
     private MatchStartedMessage MatchStarted(Seat seat)
     {
-        return new MatchStartedMessage { YourTeam = seat.Team, Snapshot = _game.GetSnapshot(seat.Team), TurnTimeLeftMs = TurnTimeLeftMs() };
+        return new MatchStartedMessage
+        {
+            YourTeam = seat.Team,
+            Snapshot = _game.GetSnapshot(seat.Team),
+            TurnTimeLeftMs = TurnTimeLeftMs(),
+            Players = _seats.Select(other => new MatchPlayer { Team = other.Team, Nickname = other.Player.Nickname, PlayerId = other.Player.PlayerId }).ToList(),
+        };
     }
 
     private async Task OnEnterTimeoutAsync()

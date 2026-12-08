@@ -26,7 +26,7 @@ public sealed class Lobby
     {
         try
         {
-            Refusal? rejection = _matchmaker.Join(connection, join.Mode, join.RoomCode);
+            Refusal? rejection = _matchmaker.Join(connection, join);
             if (rejection != null)
             {
                 connection.Reject(rejection);
