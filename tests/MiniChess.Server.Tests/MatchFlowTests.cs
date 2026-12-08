@@ -1,4 +1,6 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using MiniChess.Core.Controller;
 using MiniChess.Core.Snapshots;
 using MiniChess.Protocol;
@@ -8,7 +10,7 @@ using static MiniChess.Server.Tests.Support.MatchSteps;
 namespace MiniChess.Server.Tests;
 
 /// <summary>
-/// 실제 WebSocket 으로 로비에서 짝지은 두 클라이언트의 경기 흐름: 명령과 결과, 요청 번호, 숨김 규칙, 잘못된 입력, 무응답 연결, 끊김.
+/// 실제 WebSocket 으로 로비에서 짝지은 두 클라이언트의 경기 흐름: 명령과 결과, 요청 번호, 숨김 규칙, 잘못된 입력, 무응답 연결, 끊김, 서버 종료.
 /// 세션의 시간 초과, 재접속, 코어 예외 처리는 MiniChess.Server.Game.Tests 가 소켓 없이 본다.
 /// </summary>
 public class MatchFlowTests : IClassFixture<ServerFactory>
@@ -167,5 +169,29 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
 
         Assert.Equal(JsonValueKind.Null, ended.GetProperty("Winner").ValueKind);
         Assert.Equal("Disconnect", ended.GetProperty("Reason").GetString());
+    }
+
+    // 서버를 끄면 연결을 끊기 전에 경기를 승자 없이 무효 처리하고 서버 점검을 알린다. 짝을 기다리던 연결에도 알리고 닫는다.
+    [Fact]
+    public async Task ServerShutdown_AbortsTheMatch_AndTellsTheWaiter()
+    {
+        var server = _server.With();
+        var (a, b, _, _) = await StartMatchAsync(server);
+        await using var _a = a;
+        await using var _b = b;
+        await using TestClient waiter = await TestClient.ConnectAsync(server);
+        await WaitInQuickMatchAsync(waiter);
+
+        server.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+
+        foreach (TestClient player in new[] { a, b })
+        {
+            JsonElement ended = await player.NextEventAsync("GameEndedEvent");
+            Assert.Equal(JsonValueKind.Null, ended.GetProperty("Winner").ValueKind);
+            Assert.Equal("Aborted", ended.GetProperty("Reason").GetString());
+            Assert.Contains("점검", (await player.NextAsync("Error")).GetProperty("Message").GetString());
+        }
+
+        Assert.Contains("점검", (await waiter.NextAsync("Error")).GetProperty("Message").GetString());
     }
 }

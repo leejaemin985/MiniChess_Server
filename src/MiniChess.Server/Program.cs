@@ -14,8 +14,11 @@ builder.Logging.AddSimpleConsole(options =>
     options.TimestampFormat = "HH:mm:ss.fff ";
 });
 builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
-builder.Services.AddSingleton<ServerOptions>();
-builder.Services.AddSingleton<GameSessionOptions>();
+
+// 서버 운영 설정(동시 세션 수, 입장/재접속 시간 등)은 appsettings.json 의 "MiniChess" 절에서 읽는다. 없는 항목은 코드의 기본값을 쓴다.
+builder.Services.AddSingleton(services => Settings<ServerOptions>(services, "Server"));
+builder.Services.AddSingleton(services => Settings<GameHostOptions>(services, "GameHost"));
+builder.Services.AddSingleton(services => Settings<GameSessionOptions>(services, "GameSession"));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<GameHost>();
 builder.Services.AddSingleton<Lobby>();
@@ -23,6 +26,16 @@ builder.Services.AddSingleton<GameEntry>();
 
 WebApplication app = builder.Build();
 app.UseWebSockets();
+
+// 서버를 끌 때(Ctrl+C 등): 연결이 끊기기 전에 짝짓기를 멈추고 기다리던 연결을 닫은 뒤, 남은 경기를 승자 없이 끝낸다.
+// 이렇게 하지 않으면 서버가 연결을 끊는 순서대로 먼저 끊긴 쪽이 진다. 여기서 미리 만들어 두므로 설정 오류도 시작할 때 드러난다.
+Lobby lobby = app.Services.GetRequiredService<Lobby>();
+GameHost games = app.Services.GetRequiredService<GameHost>();
+app.Lifetime.ApplicationStopping.Register(() =>
+{
+    lobby.Shutdown();
+    games.Shutdown();
+});
 
 app.MapGet("/", () => "MiniChess server");
 
@@ -50,6 +63,15 @@ void MapClientSocket(string path, Func<IServiceProvider, PlayerConnection, Cance
         await run(context.RequestServices, connection, context.RequestAborted);
         await connection.FlushAsync();
     });
+}
+
+// appsettings 의 "MiniChess:{section}" 절을 설정 객체에 읽어 넣는다. 오타 난 항목은 무시하지 않고 오류로 알린다.
+static T Settings<T>(IServiceProvider services, string section) where T : new()
+{
+    var options = new T();
+    services.GetRequiredService<IConfiguration>().GetSection($"MiniChess:{section}")
+        .Bind(options, binder => binder.ErrorOnUnknownConfiguration = true);
+    return options;
 }
 
 // 통합 테스트(WebApplicationFactory)에서 참조한다.

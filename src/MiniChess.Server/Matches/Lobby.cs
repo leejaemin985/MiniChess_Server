@@ -13,11 +13,16 @@ namespace MiniChess.Server.Matches;
 ///   - 친구 대련: 방을 만들면 방 코드를 발급하고(RoomCreatedMessage), 그 코드로 참가한 사람과 짝짓는다. 코드는 한 번 쓰면 사라진다.
 /// 클라이언트가 아직 인게임 연결로 따로 입장하지 않으므로, 짝지으면 받은 좌석 토큰으로 로비 연결을 서버 안에서 바로 좌석에 앉히고
 /// 그 연결의 명령을 세션에 넘긴다.
+/// 세션 수가 다 차서 세션을 만들 수 없으면 새로 온 쪽만 거절하고, 기다리던 쪽(대기자, 방을 만든 사람)은 계속 기다린다.
 /// 연결 하나의 수명: 참가 요청(버전/설정 확인, 짝짓기) → (대기) → 경기 → 끊김.
 /// 연결 처리 중 어떤 예외가 나도 퇴장 처리(대기 칸과 방 코드 정리, 좌석에서 나감)는 반드시 한다.
 /// </summary>
 public sealed class Lobby
 {
+    private const string FullNotice = "서버가 가득 찼습니다. 잠시 후 다시 시도하세요.";
+    private const string ShutdownNotice = "서버 점검 중입니다. 잠시 후 다시 접속하세요.";
+    private const string WaitCancelledNotice = "서버 점검으로 대기가 취소되었습니다";
+
     private sealed class Session
     {
         public required PlayerConnection Connection { get; init; }
@@ -39,6 +44,9 @@ public sealed class Lobby
 
     /// <summary>방 코드 → 방을 만들고 기다리는 사람.</summary>
     private readonly Dictionary<string, Session> _hostedRooms = new();
+
+    /// <summary>서버를 끄는 중이다(_gate 안에서만 쓴다). 더는 참가를 받지 않는다.</summary>
+    private bool _stopping;
 
     public Lobby(GameHost games, ServerOptions options, ILogger<Lobby> logger)
     {
@@ -94,6 +102,9 @@ public sealed class Lobby
     {
         lock (_gate)
         {
+            if (_stopping)
+                return ShutdownNotice;
+
             switch (join.Mode)
             {
                 case MatchMode.Quick:
@@ -104,9 +115,10 @@ public sealed class Lobby
                         return null;
                     }
 
-                    Session opponent = _waiting;
+                    if (!TryStartMatch(_waiting, session))
+                        return FullNotice;
+
                     _waiting = null;
-                    StartMatch(opponent, session);
                     return null;
 
                 case MatchMode.CreateRoom:
@@ -119,12 +131,15 @@ public sealed class Lobby
 
                 case MatchMode.JoinRoom:
                     string? joinCode = RoomCodes.Normalize(join.RoomCode);
-                    if (joinCode == null || !_hostedRooms.Remove(joinCode, out Session? host))
+                    if (joinCode == null || !_hostedRooms.TryGetValue(joinCode, out Session? host))
                         return "방을 찾을 수 없습니다. 코드를 확인하세요.";
 
+                    if (!TryStartMatch(host, session))
+                        return FullNotice;
+
+                    _hostedRooms.Remove(joinCode);
                     host.HostedRoomCode = null;
                     _logger.LogInformation("{Connection} joined room {Code}", session.Connection.Id, joinCode);
-                    StartMatch(host, session);
                     return null;
 
                 default:
@@ -135,13 +150,20 @@ public sealed class Lobby
 
     /// <summary>
     /// 인게임 세션을 만들고 두 연결을 좌석에 앉힌다(_gate 안에서). 먼저 기다리던 쪽이 Player1 이다.
-    /// 두 번째 좌석이 차는 순간 세션이 양쪽에 경기 시작을 보낸다.
+    /// 두 번째 좌석이 차는 순간 세션이 양쪽에 경기 시작을 보낸다. 세션 수가 다 차서 만들 수 없으면 false.
     /// </summary>
-    private void StartMatch(Session first, Session second)
+    private bool TryStartMatch(Session first, Session second)
     {
-        GameSessionTicket ticket = _games.Create();
+        GameSessionTicket? ticket = _games.TryCreate();
+        if (ticket == null)
+        {
+            _logger.LogWarning("{Connection} refused: no room for a new session", second.Connection.Id);
+            return false;
+        }
+
         first.Seat = Sit(ticket, Team.Player1, first);
         second.Seat = Sit(ticket, Team.Player2, second);
+        return true;
     }
 
     private GameSeat Sit(GameSessionTicket ticket, Team team, Session session)
@@ -160,6 +182,32 @@ public sealed class Lobby
                 .ToArray());
             if (!_hostedRooms.ContainsKey(code))
                 return code;
+        }
+    }
+
+    /// <summary>
+    /// 서버를 끌 때 부른다(진행 중인 경기는 GameHost.Shutdown 이 끝낸다). 더는 참가를 받지 않고,
+    /// 짝을 기다리던 연결(빠른 대전 대기자, 방을 만든 사람)에 이유를 알리고 닫는다.
+    /// </summary>
+    public void Shutdown()
+    {
+        lock (_gate)
+        {
+            _stopping = true;
+            var waiting = _hostedRooms.Values.ToList();
+            if (_waiting != null)
+                waiting.Add(_waiting);
+
+            _waiting = null;
+            _hostedRooms.Clear();
+            foreach (Session session in waiting)
+            {
+                session.HostedRoomCode = null;
+                session.Connection.Send(new ErrorMessage { Message = WaitCancelledNotice });
+                session.Connection.Close("server shutdown");
+            }
+
+            _logger.LogInformation("Lobby shutting down: closed {Count} waiting connections", waiting.Count);
         }
     }
 

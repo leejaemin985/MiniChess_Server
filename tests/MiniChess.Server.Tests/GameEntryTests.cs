@@ -70,7 +70,7 @@ public class GameEntryTests : IClassFixture<ServerFactory>
         Assert.Contains("EnterGame", (await client.NextAsync("Error")).GetProperty("Message").GetString());
     }
 
-    private GameSessionTicket NewSession() => _server.Services.GetRequiredService<GameHost>().Create();
+    private GameSessionTicket NewSession() => _server.Services.GetRequiredService<GameHost>().TryCreate()!;
 
     private static EnterGameMessage Enter(string sessionId, string token)
     {

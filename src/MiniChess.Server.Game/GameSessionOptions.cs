@@ -3,7 +3,10 @@ using MiniChess.Protocol;
 
 namespace MiniChess.Server.Game;
 
-/// <summary>인게임 세션 운영 설정. 시간 제한의 기본값은 확정 규칙(Protocol)을 따르며, 테스트에서만 바꾼다.</summary>
+/// <summary>
+/// 인게임 세션 설정. 운영 값(EnterTimeout, ReconnectGrace)은 서버의 appsettings.json "MiniChess:GameSession" 절에서 바꾼다.
+/// 턴과 배치 제한 시간의 기본값은 확정 규칙(Protocol)을 따르며, 테스트에서만 바꾼다.
+/// </summary>
 public sealed class GameSessionOptions
 {
     /// <summary>한 턴의 제한 시간. 다 되면 서버가 그 팀의 턴을 끝낸다.</summary>

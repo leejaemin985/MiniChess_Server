@@ -17,17 +17,21 @@ public sealed class ServerFactory : WebApplicationFactory<Program>
         }));
     }
 
-    /// <summary>설정을 바꾼 새 서버.</summary>
-    public WebApplicationFactory<Program> With(Action<GameSessionOptions>? game = null, Action<ServerOptions>? server = null)
+    /// <summary>설정을 바꾼 새 서버(바꾸지 않은 설정은 코드의 기본값).</summary>
+    public WebApplicationFactory<Program> With(
+        Action<GameSessionOptions>? game = null, Action<ServerOptions>? server = null, Action<GameHostOptions>? host = null)
     {
         var gameOptions = new GameSessionOptions();
         game?.Invoke(gameOptions);
         var serverOptions = new ServerOptions();
         server?.Invoke(serverOptions);
+        var hostOptions = new GameHostOptions();
+        host?.Invoke(hostOptions);
         return WithWebHostBuilder(builder => builder.ConfigureServices(services =>
         {
             services.AddSingleton(gameOptions);
             services.AddSingleton(serverOptions);
+            services.AddSingleton(hostOptions);
         }));
     }
 }

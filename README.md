@@ -19,22 +19,24 @@
 
 | 경로 | 내용 |
 |---|---|
-| `src/MiniChess.Server/Program.cs` | 진입점. `/ws`(로비 연결)와 `/game`(인게임 연결)에서 WebSocket 을 받아 연결로 감싸 넘긴다 |
+| `src/MiniChess.Server/Program.cs` | 진입점. 운영 설정을 읽고, `/ws`(로비 연결)와 `/game`(인게임 연결)에서 WebSocket 을 받아 연결로 감싸 넘긴다. 서버를 끌 때의 처리(3장)를 건다 |
+| `src/MiniChess.Server/appsettings.json` | 서버 운영 설정(`MiniChess` 절). 항목은 3장 "운영 설정" |
 | `src/MiniChess.Server/ServerOptions.cs` | 연결 설정(무응답 제한, 보내기 제한)과 설정 지문 |
 | `src/MiniChess.Server/Connections/PlayerConnection.cs` | 연결 하나. 텍스트 메시지 받기(무응답 시간 초과), 보내기 큐(잠금을 쥔 채 네트워크를 기다리지 않게). 세션에는 `IGameClient` 로 넘어간다 |
 | `src/MiniChess.Server/Entry/EntryCheck.cs` | 참가와 입장에 공통인 버전/설정 지문 검사와 거절 |
 | `src/MiniChess.Server/Entry/GameEntry.cs` | 인게임 연결 하나의 수명: `EnterGame` 검사 → 토큰으로 입장 → 메시지 루프 → 퇴장 |
 | `src/MiniChess.Server/Entry/SeatMessages.cs` | 참가나 입장을 마친 연결의 메시지 처리(Ping, 명령을 좌석으로) |
 | `src/MiniChess.Server/Matches/Lobby.cs` | 짝짓기와 로비 연결 하나의 수명. 짝지으면 세션을 만들고 로비 연결을 서버 안에서 좌석에 앉힌다(3장) |
-| `src/MiniChess.Server.Game/GameHost.cs` | 도는 세션 목록. 세션을 만들어 좌석 토큰을 내주고(`Create`), 토큰으로 들어오는 연결을 좌석에 앉힌다(`Enter`) |
-| `src/MiniChess.Server.Game/GameSession.cs` | 경기 하나. 입장, 명령, 시간 초과, 끊김과 재접속을 잠금으로 하나씩 처리하고 팀마다 시점을 걸러 보낸다 |
+| `src/MiniChess.Server.Game/GameHost.cs` | 도는 세션 목록. 세션을 만들어 좌석 토큰을 내주고(`TryCreate`, 세션 수 제한), 토큰으로 들어오는 연결을 좌석에 앉힌다(`Enter`). 서버를 끌 때 남은 세션을 끝낸다(`Shutdown`) |
+| `src/MiniChess.Server.Game/GameHostOptions.cs` | 세션 목록 운영 설정(동시 세션 수) |
+| `src/MiniChess.Server.Game/GameSession.cs` | 경기 하나. 입장, 명령, 시간 초과, 끊김과 재접속, 서버 종료를 잠금으로 하나씩 처리하고 팀마다 시점을 걸러 보낸다 |
 | `src/MiniChess.Server.Game/GameSeat.cs` | 좌석 손잡이(`GameSeat`), 입장 결과, 세션 표(`GameSessionTicket`: 세션 Id 와 좌석별 토큰) |
 | `src/MiniChess.Server.Game/SessionToken.cs` | 좌석 토큰(256비트 난수, 일정 시간 비교) |
-| `src/MiniChess.Server.Game/GameSessionOptions.cs` | 시간 제한(턴, 배치, 입장, 재접속 유예)과 경기 생성. 기본값은 Protocol 의 확정 값이고 테스트에서만 바꾼다 |
+| `src/MiniChess.Server.Game/GameSessionOptions.cs` | 시간 제한(턴, 배치, 입장, 재접속 유예)과 경기 생성. 입장과 재접속 유예는 운영 설정, 턴과 배치는 Protocol 의 확정 값(테스트에서만 바꾼다) |
 | `src/MiniChess.Server.Game/MatchRecord.cs` | 재현 기록(시드 + 상태를 바꾼 일의 순서)과 다시 진행(`Replay`) |
 | `src/MiniChess.Server.Game/IGameClient.cs` | 세션이 아는 연결의 모양(보내기, 닫기) |
-| `tests/MiniChess.Server.Game.Tests/` | 인게임 단위 테스트. 가짜 연결(`FakeClient`)과 가짜 시계(`FakeTimeProvider`)로 소켓과 실제 대기 없이 돈다 |
-| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트. `LobbyTests`(참가 검사, 짝짓기), `GameEntryTests`(토큰 입장), `MatchFlowTests`(경기 흐름) |
+| `tests/MiniChess.Server.Game.Tests/` | 인게임 단위 테스트. 가짜 연결(`FakeClient`)과 가짜 시계(`FakeTimeProvider`)로 소켓과 실제 대기 없이 돈다. `GameSessionTests`(세션 하나), `GameHostTests`(세션 수 제한, 서버 종료, 여러 세션 동시 진행) |
+| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트. `LobbyTests`(참가 검사, 짝짓기, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(경기 흐름, 서버 종료) |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 |
 | `StartServer.bat` | 같은 네트워크(LAN)에서 열기. 포트 5055, 주소 `ws://<이 PC IP>:5055/ws` |
 
@@ -59,7 +61,8 @@
 - **빠른 대전**(`MatchMode.Quick`): 빠른 대전 대기자가 있으면 짝짓고, 없으면 대기자가 된다(대기 칸 하나).
 - **친구 대련**: 방 만들기(`CreateRoom`)는 방 코드를 발급해 `RoomCreatedMessage` 로 알려 주고 기다린다. 방 참가(`JoinRoom`)는 그 코드의 방을 만든 사람과 짝짓고 코드를 지운다. 없는 코드면 거절한다. 코드는 암호학적 난수로 만들고 형식은 Protocol 의 `RoomCodes` 다.
 - 두 방식은 서로 섞이지 않는다. 방 목록은 없다.
-- **짝지은 뒤**: `GameHost.Create` 로 세션을 만들고, 받은 토큰으로 두 로비 연결을 서버 안에서 바로 좌석에 앉힌다(먼저 기다리던 쪽이 Player1). 클라이언트가 아직 인게임 연결로 따로 들어오지 않기 때문이다. 두 번째 좌석이 차는 순간 세션이 경기 시작을 보낸다. 짝짓기와 좌석 앉히기를 로비 잠금(`_gate`) 안에서 하므로, 짝지어지는 순간 한쪽이 끊겨도 경기 시작이 종료 알림보다 먼저 나간다.
+- **짝지은 뒤**: `GameHost.TryCreate` 로 세션을 만들고, 받은 토큰으로 두 로비 연결을 서버 안에서 바로 좌석에 앉힌다(먼저 기다리던 쪽이 Player1). 클라이언트가 아직 인게임 연결로 따로 들어오지 않기 때문이다. 두 번째 좌석이 차는 순간 세션이 경기 시작을 보낸다. 짝짓기와 좌석 앉히기를 로비 잠금(`_gate`) 안에서 하므로, 짝지어지는 순간 한쪽이 끊겨도 경기 시작이 종료 알림보다 먼저 나간다.
+- **서버가 가득 참**: 세션 수가 `MaxSessions` 에 차서 세션을 만들 수 없으면 새로 온 쪽만 "서버가 가득 찼습니다" 로 거절한다. 기다리던 쪽(빠른 대전 대기자, 방을 만든 사람과 그 방 코드)은 그대로 남아, 경기 하나가 끝나 자리가 나면 다음 참가자와 짝지어진다.
 
 ### 인게임 연결 하나 (`/game`, `GameEntry.RunAsync`)
 접속 → 첫 메시지가 `EnterGame` 인지와 버전/설정 지문 확인 → `GameHost.Enter(세션 Id, 토큰)` → 메시지 루프(로비와 같은 `SeatMessages`) → 끊기면 좌석에서 나간다. 지금 클라이언트는 이 연결을 쓰지 않는다(테스트가 쓴다).
@@ -74,21 +77,37 @@
 - **끊김**(`LeaveAsync`): 재접속 유예(`ReconnectGrace`)가 0(기본)이면 바로, 아니면 유예가 지나도 돌아오지 않을 때 끊김으로 끝낸다. 전투 중이면 남은 쪽 승리, 배치 단계면 승자 없이 끝낸다. 유예 안에 같은 토큰으로 들어오면 그 좌석에 다시 앉히고 그 연결에만 지금 상태(`MatchStarted`)를 보낸다.
 - **경기 종료**: 마지막 상태를 보낸 뒤 앉은 연결을 닫는다. 클라이언트는 받은 상태로 종료를 알고 있으므로 끊김 안내를 띄우지 않는다.
 - **무효 처리**: 명령 처리 중 예외면 종료 이벤트(`GameEndReason.Aborted`)를 보내고 결과는 `ServerError`. 시점을 만들지 못한 경우는 종료 이벤트도 보낼 수 없어 `ErrorMessage` 를 보내고 닫는다.
+- **끝난 뒤 도착한 명령**: 닫히는 중인 연결이 늦게 보낸 명령은 경기에 넣지 않고 `GameOver` 결과만 보낸다(취소된 세션의 경기는 시작하지 않은 채 남아 있다).
+
+### 서버 종료 (`Program.cs` 의 `ApplicationStopping`)
+Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로 한다. 이렇게 하지 않으면 서버가 연결을 끊는 순서대로 먼저 끊긴 쪽이 진다.
+1. `Lobby.Shutdown`: 더는 참가를 받지 않고, 짝을 기다리던 연결(빠른 대전 대기자, 방을 만든 사람)에 "서버 점검으로 대기가 취소되었습니다" 를 보내고 닫는다.
+2. `GameHost.Shutdown`: 더는 세션을 만들지 않고, 남은 세션을 모두 끝낸다(`GameSession.Shutdown`). 경기 중(배치 단계 포함)이면 승자 없는 무효 처리 이벤트(`GameEndReason.Aborted`)를 보낸 뒤 "서버 점검으로 경기가 무효 처리되었습니다" 오류를 보낸다. 클라이언트는 나중에 받은 이 문구를 안내로 띄운다. 입장 대기 중이면 "서버 점검으로 경기가 취소되었습니다" 를 보낸다. 서버 오류가 아니므로 재현 기록은 남기지 않는다.
+- 아직 첫 메시지(참가, 입장)를 보내지 않은 연결은 닫지 않는다. 호스트의 종료 대기 시간이 지나면 끊긴다.
+
+### 운영 설정 (`appsettings.json` 의 `MiniChess` 절)
+서버 관리자가 바꾸는 값이다. 바꾼 뒤 서버를 다시 켠다. 명령줄(`--MiniChess:GameHost:MaxSessions=200`)이나 환경 변수(`MiniChess__GameHost__MaxSessions=200`)로도 덮어쓸 수 있다.
+파일에 없는 항목은 코드의 기본값을 쓰고, 없는 이름(오타)이 있으면 서버가 시작하지 않고 오류를 낸다. 시간은 `"시:분:초"` 형식이다.
+
+| 절:항목 | 기본값 | 뜻 | 코드 |
+|---|---|---|---|
+| `GameHost:MaxSessions` | 100 | 동시에 둘 수 있는 세션 수(입장 대기 포함). 다 차면 새로 짝지어지는 쪽을 거절한다 | `GameHostOptions` |
+| `GameSession:EnterTimeout` | 30초 | 세션을 만든 뒤 두 좌석이 다 들어와야 하는 시간. 넘으면 취소한다 | `GameSessionOptions` |
+| `GameSession:ReconnectGrace` | 0 | 경기 중 끊긴 좌석이 같은 토큰으로 돌아올 수 있는 시간. 0 이면 끊기는 즉시 끝낸다 | `GameSessionOptions` |
+| `Server:SendTimeout` | 10초 | 보내기 하나의 제한 시간. 넘거나 보내기 큐가 넘치면 끊는다 | `ServerOptions` |
 
 ### 연결 확인과 시간 값
+클라이언트와 맞아야 하는 확정 값이다. 운영 설정에 두지 않는다.
 | 값 | 정의 | 뜻 |
 |---|---|---|
 | `ProtocolInfo.PingIntervalSeconds` | Protocol | 클라이언트가 Ping 을 보내는 간격 |
 | `ProtocolInfo.ConnectionTimeoutSeconds` | Protocol | 이 시간 동안 아무것도 받지 못하면 끊긴 것으로 본다(양쪽 모두). 서버 값은 `ServerOptions.ConnectionTimeout` |
 | `ProtocolInfo.MaxMessageBytes` | Protocol | 메시지 하나의 최대 크기. 넘으면 끊는다 |
 | `OnlineMatch.TurnTimeSeconds`, `SetupTimeSeconds` | Protocol | 턴, 배치 제한 시간. 서버 값은 `GameSessionOptions.TurnTime`, `SetupTime` |
-| `GameSessionOptions.EnterTimeout` | 서버 | 세션을 만든 뒤 두 좌석이 다 들어와야 하는 시간 |
-| `GameSessionOptions.ReconnectGrace` | 서버 | 끊긴 좌석이 같은 토큰으로 돌아올 수 있는 시간. 0 이면 기다리지 않는다 |
-| `ServerOptions.SendTimeout` | 서버 | 보내기 하나의 제한 시간. 넘거나 보내기 큐가 넘치면 끊는다 |
 
 ## 4. 로그와 재현
 
-- 한 줄 로그에 접속/끊김, 세션 생성과 종료(그때 도는 세션 수), 입장, 명령 결과, 시간 초과가 남는다. 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다.
+- 한 줄 로그에 접속/끊김, 세션 생성과 종료(그때 도는 세션 수), 입장, 명령 결과, 시간 초과, 서버 종료가 남는다. 세션 수가 다 차서 거절하면 경고(`Session refused: ...`)가 남는다. 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다.
 - 무효 처리하면 오류 로그에 `seed=... replay={...}` 가 남는다. `replay` 값을 `MatchRecord.Replay(json, GameSessionOptions.CreateGame)`(기본 `OnlineMatch.Create`)에 넣으면 같은 경기를 같은 순서로 다시 진행해 같은 예외를 낸다. 테스트로 옮겨 원인을 찾는다(`GameSessionTests.CoreException_AbortsTheMatch_AndLogsAReplayThatReproducesIt` 참고).
 - 통합 테스트(`ServerFactory`)는 경고 이상만 로그에 남긴다. 거절 테스트의 경고 몇 줄은 정상이다.
 
@@ -105,9 +124,14 @@
 - `GameSessionTests` 에 단위 테스트를 넣는다. 시간은 `FakeTimeProvider.Advance` 로 넘긴다.
 - 클라이언트가 받는 메시지나 그 순서를 바꾸면 Unity 저장소의 `OnlineMatchClient` 도 같이 본다(특히 연결이 닫히는 순간: 클라이언트는 닫히기 전에 받은 상태와 오류로 안내를 정한다). WebSocket 흐름은 `MatchFlowTests` 에서 확인한다.
 
+### 운영 설정 추가
+1. 그 값을 쓰는 설정 클래스(`GameHostOptions`, `GameSessionOptions`, `ServerOptions`)에 속성과 기본값을 넣는다. 새 클래스면 `Program.cs` 에서 `Settings<T>(services, "절 이름")` 으로 등록한다.
+2. `appsettings.json` 의 `MiniChess` 절에 같은 이름으로 넣고 한 줄 설명을 단다. 기본값과 같은 값으로 둔다.
+3. 3장 "운영 설정" 표에 넣는다. 클라이언트와 맞아야 하는 값(프로토콜, 규칙)은 운영 설정에 두지 않는다.
+
 ## 6. 이 문서를 고쳐야 할 때
 
 - 파일을 추가, 삭제, 이름 변경했을 때(1장)
 - 2장의 규칙이 바뀌었을 때(잠금, 계층 의존, 토큰, 예외 처리, 재현 기록, 시점, 참가 검사)
-- 연결이나 세션의 처리 순서, 시간 값의 위치가 바뀌었을 때(3장)
+- 연결이나 세션의 처리 순서, 서버 종료 처리, 운영 설정 항목, 시간 값의 위치가 바뀌었을 때(3장)
 - 로그 형식이나 재현 방법이 바뀌었을 때(4장)

@@ -1,5 +1,7 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using MiniChess.Protocol;
+using MiniChess.Server.Game;
 using MiniChess.Server.Tests.Support;
 using static MiniChess.Server.Tests.Support.MatchSteps;
 
@@ -128,6 +130,28 @@ public class LobbyTests : IClassFixture<ServerFactory>
         await guest.SendAsync(Join(MatchMode.JoinRoom, code));
         await host.NextAsync("MatchStarted");
         await guest.NextAsync("MatchStarted");
+    }
+
+    // 세션 수가 다 차면 새로 짝지어지는 쪽만 거절한다. 기다리던 쪽은 계속 기다리다 경기 하나가 끝나 자리가 나면 짝지어진다.
+    [Fact]
+    public async Task FullServer_RefusesTheNewcomer_AndTheWaiterKeepsWaiting()
+    {
+        var server = _server.With(host: options => options.MaxSessions = 1);
+        var (a, b, _, _) = await StartMatchAsync(server);
+        await using var _b = b;
+        await using TestClient waiter = await TestClient.ConnectAsync(server);
+        await using TestClient late = await TestClient.ConnectAsync(server);
+        await using TestClient next = await TestClient.ConnectAsync(server);
+        await WaitInQuickMatchAsync(waiter);
+
+        await late.SendAsync(Join());
+        Assert.Contains("가득", (await late.NextAsync("Error")).GetProperty("Message").GetString());
+
+        await a.DisposeAsync();
+        await WaitUntilAsync(() => server.Services.GetRequiredService<GameHost>().Count == 0);
+        await next.SendAsync(Join());
+        await waiter.NextAsync("MatchStarted");
+        await next.NextAsync("MatchStarted");
     }
 
     /// <summary>방을 만들고 발급받은 코드를 돌려준다.</summary>

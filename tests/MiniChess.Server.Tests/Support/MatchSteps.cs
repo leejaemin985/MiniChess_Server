@@ -31,6 +31,22 @@ public static class MatchSteps
         return (a, b, aStart, bStart);
     }
 
+    /// <summary>빠른 대전에 참가하고 대기자가 될 때까지 기다린다(참가 뒤에 보낸 Ping 의 응답이 오면 참가가 처리된 것이다).</summary>
+    public static async Task WaitInQuickMatchAsync(TestClient client)
+    {
+        await client.SendAsync(Join());
+        await client.SendAsync(new PingMessage());
+        await client.NextAsync("Pong");
+    }
+
+    /// <summary>condition 이 참이 될 때까지 기다린다. 5초 안에 참이 되지 않으면 실패.</summary>
+    public static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!condition())
+            await Task.Delay(10, timeout.Token);
+    }
+
     /// <summary>받은 경기 시작 상태의 자기 시작 칸에 정해진 네 캐릭터를 놓는다.</summary>
     public static PlaceUnitsMessage Placement(JsonElement matchStarted, int requestId)
     {

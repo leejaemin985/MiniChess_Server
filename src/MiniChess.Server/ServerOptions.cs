@@ -2,7 +2,10 @@ using MiniChess.Protocol;
 
 namespace MiniChess.Server;
 
-/// <summary>연결과 참가 검사 설정. 기본값은 확정 규칙(Protocol)을 따르며, 테스트에서만 바꾼다. 경기 운영 설정은 GameSessionOptions 에 있다.</summary>
+/// <summary>
+/// 연결과 참가 검사 설정. 운영 값(SendTimeout)은 appsettings.json 의 "MiniChess:Server" 절에서 바꾼다.
+/// 프로토콜 값(ConnectionTimeout, ConfigHash)은 클라이언트와 맞아야 하므로 기본값(Protocol)을 따르며, 테스트에서만 바꾼다. 경기 운영 설정은 GameSessionOptions 에 있다.
+/// </summary>
 public sealed class ServerOptions
 {
     /// <summary>이 시간 동안 클라이언트에게서 아무 메시지도 받지 못하면 끊긴 것으로 본다.</summary>

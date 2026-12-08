@@ -8,23 +8,38 @@ namespace MiniChess.Server.Game.Tests.Support;
 
 /// <summary>
 /// 가짜 시계로 도는 GameHost 와 그 세션 하나, 두 가짜 연결. 시간은 Time.Advance 로만 흐르고, 타이머 처리는 Advance 안에서 끝난다.
+/// 같은 호스트에 세션을 더 열려면 Another 를 쓴다.
 /// </summary>
 internal sealed class TestSession
 {
     private static readonly string[] Lineup = { ChemistPiece.PieceId, ArcherPiece.PieceId, GardenerPiece.PieceId, ScythePiece.PieceId };
 
-    public TestSession(Action<GameSessionOptions>? configure = null)
+    public TestSession(Action<GameSessionOptions>? configure = null, Action<GameHostOptions>? host = null)
     {
+        Time = new FakeTimeProvider();
+        Options = new GameSessionOptions();
+        Logs = new CapturedLogs();
         configure?.Invoke(Options);
-        Host = new GameHost(Options, Time, Logs);
-        Ticket = Host.Create();
+        var hostOptions = new GameHostOptions();
+        host?.Invoke(hostOptions);
+        Host = new GameHost(hostOptions, Options, Time, Logs);
+        Ticket = NewTicket();
     }
 
-    public FakeTimeProvider Time { get; } = new();
+    private TestSession(TestSession sameHost)
+    {
+        Time = sameHost.Time;
+        Options = sameHost.Options;
+        Logs = sameHost.Logs;
+        Host = sameHost.Host;
+        Ticket = NewTicket();
+    }
 
-    public GameSessionOptions Options { get; } = new();
+    public FakeTimeProvider Time { get; }
 
-    public CapturedLogs Logs { get; } = new();
+    public GameSessionOptions Options { get; }
+
+    public CapturedLogs Logs { get; }
 
     public GameHost Host { get; }
 
@@ -41,12 +56,17 @@ internal sealed class TestSession
     public GameSeat? Seat2 { get; private set; }
 
     /// <summary>두 좌석이 모두 들어와 경기가 시작된(배치 단계) 세션.</summary>
-    public static TestSession Started(Action<GameSessionOptions>? configure = null)
+    public static TestSession Started(Action<GameSessionOptions>? configure = null) => new TestSession(configure).EnterBoth();
+
+    /// <summary>같은 호스트와 시계에 세션 하나를 더 연다. 호스트가 다 찼으면 테스트 실패.</summary>
+    public TestSession Another() => new(this);
+
+    /// <summary>두 좌석이 모두 들어간다(경기가 시작되어 배치 단계가 된다).</summary>
+    public TestSession EnterBoth()
     {
-        var session = new TestSession(configure);
-        session.Seat1 = session.Enter(Team.Player1, session.P1);
-        session.Seat2 = session.Enter(Team.Player2, session.P2);
-        return session;
+        Seat1 = Enter(Team.Player1, P1);
+        Seat2 = Enter(Team.Player2, P2);
+        return this;
     }
 
     /// <summary>그 팀의 토큰으로 들어간다. 거절되면 테스트 실패.</summary>
@@ -71,9 +91,11 @@ internal sealed class TestSession
     }
 
     /// <summary>그 팀이 받은 스냅샷의 시작 칸 앞쪽부터 정해진 네 캐릭터를 놓는다.</summary>
-    public PlaceUnitsMessage Placement(Team team, int requestId)
+    public PlaceUnitsMessage Placement(Team team, int requestId) => Placement(ClientOf(team).Snapshot, team, requestId);
+
+    /// <summary>snapshot 의 그 팀 시작 칸 앞쪽부터 정해진 네 캐릭터를 놓는다.</summary>
+    public static PlaceUnitsMessage Placement(GameSnapshot snapshot, Team team, int requestId)
     {
-        GameSnapshot snapshot = ClientOf(team).Snapshot;
         PlayerSnapshot player = snapshot.Players.Single(p => p.Team == team);
         return new PlaceUnitsMessage
         {
@@ -84,4 +106,6 @@ internal sealed class TestSession
                 .ToList(),
         };
     }
+
+    private GameSessionTicket NewTicket() => Host.TryCreate() ?? throw new InvalidOperationException("세션을 만들지 못함(호스트가 다 참)");
 }

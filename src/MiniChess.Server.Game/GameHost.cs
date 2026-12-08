@@ -5,8 +5,9 @@ using MiniChess.Core.Common;
 namespace MiniChess.Server.Game;
 
 /// <summary>
-/// 서버에서 도는 인게임 세션 목록. 세션을 만들어 좌석 토큰을 내주고(Create), 토큰을 가지고 들어오는 연결을 그 세션 좌석에 앉힌다(Enter).
-/// 세션은 끝나면 스스로 목록에서 빠진다. 누가 세션을 만드는지(로비, 테스트)는 모른다. 여러 스레드에서 같이 불러도 된다.
+/// 서버에서 도는 인게임 세션 목록. 세션을 만들어 좌석 토큰을 내주고(TryCreate), 토큰을 가지고 들어오는 연결을 그 세션 좌석에 앉힌다(Enter).
+/// 세션은 끝나면 스스로 목록에서 빠진다. 동시에 둘 수 있는 세션 수는 GameHostOptions.MaxSessions 까지다.
+/// 서버를 끌 때(Shutdown) 남은 세션을 모두 승자 없이 끝낸다. 누가 세션을 만드는지(로비, 테스트)는 모른다. 여러 스레드에서 같이 불러도 된다.
 /// </summary>
 public sealed class GameHost
 {
@@ -14,13 +15,22 @@ public sealed class GameHost
     private const int IdLength = 12;
 
     private readonly ConcurrentDictionary<string, GameSession> _sessions = new();
+
+    /// <summary>세션 추가와 종료 시작을 차례로 처리한다(세션 수 제한을 넘지 않고, 종료를 시작한 뒤에는 세션이 생기지 않게).</summary>
+    private readonly object _gate = new();
+
+    private readonly GameHostOptions _hostOptions;
     private readonly GameSessionOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
     private readonly ILogger _sessionLogger;
 
-    public GameHost(GameSessionOptions options, TimeProvider time, ILoggerFactory loggers)
+    /// <summary>종료를 시작했다(_gate 안에서만 쓴다). 더는 세션을 만들지 않는다.</summary>
+    private bool _stopping;
+
+    public GameHost(GameHostOptions hostOptions, GameSessionOptions options, TimeProvider time, ILoggerFactory loggers)
     {
+        _hostOptions = hostOptions;
         _options = options;
         _time = time;
         _logger = loggers.CreateLogger<GameHost>();
@@ -30,18 +40,29 @@ public sealed class GameHost
     /// <summary>지금 목록에 있는 세션 수(입장을 기다리는 것 포함).</summary>
     public int Count => _sessions.Count;
 
-    /// <summary>새 세션을 만든다. 두 좌석이 GameSessionOptions.EnterTimeout 안에 들어와야 경기가 시작된다.</summary>
-    public GameSessionTicket Create()
+    /// <summary>
+    /// 새 세션을 만든다. 두 좌석이 GameSessionOptions.EnterTimeout 안에 들어와야 경기가 시작된다.
+    /// 세션 수가 GameHostOptions.MaxSessions 에 찼거나 서버를 끄는 중이면 만들지 않고 null 을 돌려준다.
+    /// </summary>
+    public GameSessionTicket? TryCreate()
     {
-        while (true)
+        GameSession session;
+        lock (_gate)
         {
-            var session = new GameSession(Guid.NewGuid().ToString("N")[..IdLength], _options, _time, _sessionLogger, Remove);
-            if (!_sessions.TryAdd(session.Id, session))
-                continue; // Id 가 겹쳤다. 이 세션은 아무도 들어오지 못하고 입장 시간 초과로 스스로 끝난다.
+            if (_stopping)
+                return null;
+            if (_sessions.Count >= _hostOptions.MaxSessions)
+            {
+                _logger.LogWarning("Session refused: {Count} of {Max} sessions open", _sessions.Count, _hostOptions.MaxSessions);
+                return null;
+            }
 
-            _logger.LogInformation("Session {Session} opened; {Count} sessions", session.Id, _sessions.Count);
-            return new GameSessionTicket(session.Id, session.TokenOf(Team.Player1), session.TokenOf(Team.Player2));
+            session = new GameSession(NewId(), _options, _time, _sessionLogger, Remove);
+            _sessions[session.Id] = session;
         }
+
+        _logger.LogInformation("Session {Session} opened; {Count} sessions", session.Id, _sessions.Count);
+        return new GameSessionTicket(session.Id, session.TokenOf(Team.Player1), session.TokenOf(Team.Player2));
     }
 
     /// <summary>토큰의 좌석에 연결을 앉힌다. 없는 세션, 맞지 않는 토큰, 이미 찬 좌석, 끝난 경기면 거절 사유를 돌려준다.</summary>
@@ -51,6 +72,44 @@ public sealed class GameHost
             return EnterResult.Rejected("경기를 찾을 수 없습니다");
 
         return session.Enter(token, client);
+    }
+
+    /// <summary>
+    /// 서버를 끌 때 부른다. 더는 세션을 만들지 않고, 남은 세션을 모두 승자 없이 끝낸다(경기 중이면 무효 처리, 입장 대기 중이면 취소).
+    /// 앉은 연결에는 이유를 알리고 닫는다. 연결이 끊기기 전에 불러야 끊긴 순서대로 승패가 갈리지 않는다.
+    /// </summary>
+    public void Shutdown()
+    {
+        GameSession[] sessions;
+        lock (_gate)
+        {
+            _stopping = true;
+            sessions = _sessions.Values.ToArray();
+        }
+
+        _logger.LogInformation("Shutting down: ending {Count} sessions", sessions.Length);
+        foreach (GameSession session in sessions)
+        {
+            try
+            {
+                session.Shutdown();
+            }
+            catch (Exception exception)
+            {
+                _logger.LogError(exception, "Session {Session}: error while shutting down", session.Id);
+            }
+        }
+    }
+
+    /// <summary>아직 쓰이지 않는 세션 Id(_gate 안에서).</summary>
+    private string NewId()
+    {
+        while (true)
+        {
+            string id = Guid.NewGuid().ToString("N")[..IdLength];
+            if (!_sessions.ContainsKey(id))
+                return id;
+        }
     }
 
     private void Remove(GameSession session)

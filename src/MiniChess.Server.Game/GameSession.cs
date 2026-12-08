@@ -16,7 +16,7 @@ internal enum GameSessionState
     /// <summary>경기 중(배치와 전투).</summary>
     Running,
 
-    /// <summary>끝났다(경기 종료, 또는 입장 시간 초과로 취소). 연결을 닫았고 더는 들어올 수 없다.</summary>
+    /// <summary>끝났다(경기 종료, 입장 시간 초과로 취소, 또는 서버 종료). 연결을 닫았고 더는 들어올 수 없다.</summary>
     Ended,
 }
 
@@ -31,6 +31,7 @@ internal enum GameSessionState
 ///   - 코어 예외: 상태가 처리 도중에 멈췄을 수 있으므로 경기를 무효 처리하고(승자 없음) 양쪽에 알린다.
 ///     경기를 바꾸는 코어 호출은 Guard 안에서, 시점(스냅샷, 이벤트) 만들기는 SendViews 안에서 하며, 둘 다 예외를 무효 처리로 바꾼다.
 ///     로그에 재현 기록(MatchRecord: 시드와 상태를 바꾼 일의 순서)을 남겨 MatchRecord.Replay 로 같은 오류를 다시 일으킬 수 있다.
+///   - 서버 종료(Shutdown): 경기 중이면 승자 없이 무효 처리하고, 입장 대기 중이면 취소한다. 오류가 아니므로 재현 기록은 남기지 않는다.
 /// 각 연결에는 자기 팀 시점으로 거른 스냅샷/이벤트만 보낸다(상대 덫, 포격 조준 칸, 배치 단계의 상대 배치 등은 빠진다).
 /// 끝나면 연결을 닫고 GameHost 목록에서 빠진다. 보내기는 큐에 넣기만 하므로 잠금을 쥔 채 네트워크를 기다리지 않는다.
 /// 시간은 TimeProvider 로 잰다(테스트는 시간을 직접 넘긴다).
@@ -58,6 +59,8 @@ internal sealed class GameSession
 
     private const string AbortedNotice = "서버 오류로 경기가 무효 처리되었습니다";
     private const string CancelledNotice = "상대가 입장하지 않아 경기가 취소되었습니다";
+    private const string ShutdownAbortedNotice = "서버 점검으로 경기가 무효 처리되었습니다";
+    private const string ShutdownCancelledNotice = "서버 점검으로 경기가 취소되었습니다";
 
     private readonly GameController _game;
     private readonly Seat[] _seats;
@@ -169,6 +172,13 @@ internal sealed class GameSession
                 return;
             }
 
+            // 끝난 세션(닫히는 중인 연결에서 늦게 온 명령)은 경기에 넣지 않는다. 취소된 세션의 경기는 끝나지 않은 채 남아 있다.
+            if (_state == GameSessionState.Ended)
+            {
+                from.Send(new CommandResultMessage { RequestId = command.RequestId, Success = false, Reason = CommandOutcome.GameOver });
+                return;
+            }
+
             if (command.RequestId < seat.LastRequestId)
                 return;
             if (command.RequestId == seat.LastRequestId && seat.LastResult != null)
@@ -224,6 +234,43 @@ internal sealed class GameSession
 
             EndByDisconnect(seat);
             EndIfOver();
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    /// <summary>
+    /// 서버를 끄기 전에 세션을 끝낸다. 경기 중이면 승자 없이 무효 처리해(GameEndReason.Aborted) 양쪽에 보내고, 입장 대기 중이면 취소한다.
+    /// 앉은 연결에 이유(서버 점검)를 알리고 닫는다. 서버 오류가 아니므로 재현 기록은 남기지 않는다.
+    /// </summary>
+    public void Shutdown()
+    {
+        _lock.Wait();
+        try
+        {
+            if (_state == GameSessionState.Ended)
+                return;
+
+            bool running = _state == GameSessionState.Running;
+            _logger.LogInformation("Session {Session}: server shutting down, {Result}", Id, running ? "match aborted" : "cancelled");
+            try
+            {
+                if (running)
+                {
+                    IReadOnlyList<GameEvent> events = _game.Abort();
+                    if (events.Count > 0)
+                        BroadcastUpdate(events);
+                }
+            }
+            finally
+            {
+                // 클라이언트는 무효 처리 이벤트보다 나중에 받은 오류 문구를 띄운다.
+                foreach (Seat seat in _seats)
+                    seat.Client?.Send(new ErrorMessage { Message = running ? ShutdownAbortedNotice : ShutdownCancelledNotice });
+                End("server shutdown");
+            }
         }
         finally
         {

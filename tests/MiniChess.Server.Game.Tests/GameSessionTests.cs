@@ -78,6 +78,20 @@ public class GameSessionTests
         Assert.False(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player2Token, session.P2).IsEntered);
     }
 
+    // 취소된 세션에 닫히기 전의 연결이 늦게 보낸 명령은 경기에 넣지 않는다(취소된 경기는 시작하지 않은 채 남아 있다).
+    [Fact]
+    public async Task Command_AfterTheSessionWasCancelled_IsNotApplied()
+    {
+        var session = new TestSession();
+        GameSeat seat = session.Enter(Team.Player1, session.P1);
+        session.Time.Advance(session.Options.EnterTimeout);
+
+        await seat.HandleAsync(TestSession.Placement(OnlineMatch.Create(0).GetSnapshot(Team.Player1), Team.Player1, requestId: 1));
+
+        Assert.Equal(CommandOutcome.GameOver, session.P1.Last<CommandResultMessage>().Reason);
+        Assert.Empty(session.P1.Received.OfType<StateUpdateMessage>());
+    }
+
     // 경기 전에 나가면 좌석만 비고, 같은 토큰으로 다시 들어올 수 있다.
     [Fact]
     public async Task LeavingBeforeTheStart_FreesTheSeat_ForTheSameToken()
