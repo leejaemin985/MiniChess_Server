@@ -1,13 +1,15 @@
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Mvc.Testing;
+using MiniChess.Core.Snapshots;
 using MiniChess.Protocol;
 
 namespace MiniChess.Server.Tests.Support;
 
 /// <summary>
-/// 테스트용 WebSocket 클라이언트. 공용 형식(ProtocolJson)으로 보내고, 받은 메시지는 JSON 그대로 쌓아 두고 원하는 종류를 순서대로 꺼낸다.
+/// 테스트용 WebSocket 클라이언트. 공용 형식(ProtocolJson)으로 보내고, 받은 메시지는 JSON 으로 쌓아 두고(상태 갱신에는 맞춘 경기 상태를 채워) 원하는 종류를 순서대로 꺼낸다.
 /// </summary>
 public sealed class TestClient : IAsyncDisposable
 {
@@ -15,6 +17,7 @@ public sealed class TestClient : IAsyncDisposable
     private readonly List<JsonElement> _messages = new();
     private readonly Queue<JsonElement> _events = new();
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly SnapshotReceiver _snapshots = new();
     private bool _disposed;
 
     /// <summary>서버가 연결을 닫으며 보낸 이유. 아직 닫히지 않았으면 null.</summary>
@@ -25,8 +28,13 @@ public sealed class TestClient : IAsyncDisposable
         _socket = socket;
     }
 
-    /// <summary>마지막으로 받은 경기 상태(MatchStarted 또는 StateUpdate 의 본문).</summary>
+    /// <summary>마지막으로 받은 경기 상태(MatchStarted 또는 StateUpdate 의 본문). 차이로 온 상태 갱신에도 Snapshot 이 채워져 있다.</summary>
     public JsonElement? LatestUpdate { get; private set; }
+
+    /// <summary>받은 상태 갱신 중 차이로 온 것과 전체로 온 것(재동기화 요청의 답)의 수.</summary>
+    public int ChangeUpdates { get; private set; }
+
+    public int FullUpdates { get; private set; }
 
     /// <summary>서버의 path(로비 "ws", 인게임 ProtocolInfo.GamePath)에 붙는다.</summary>
     public static async Task<TestClient> ConnectAsync(WebApplicationFactory<Program> server, string path = "ws")
@@ -139,20 +147,52 @@ public sealed class TestClient : IAsyncDisposable
         }
 
         Assert.Equal(WebSocketMessageType.Text, result.MessageType);
-        JsonElement message = JsonDocument.Parse(stream.ToArray()).RootElement.Clone();
+        string json = Encoding.UTF8.GetString(stream.ToArray());
+        JsonElement message = JsonDocument.Parse(json).RootElement.Clone();
         string? type = message.GetProperty("Type").GetString();
-        JsonElement payload = message.GetProperty("Payload");
+        if (type is "StateUpdate" or "MatchStarted")
+        {
+            message = WithSnapshot(message, json);
+            LatestUpdate = message.GetProperty("Payload");
+        }
+
         if (type == "StateUpdate")
         {
-            foreach (JsonElement envelope in payload.GetProperty("Events").EnumerateArray())
+            foreach (JsonElement envelope in message.GetProperty("Payload").GetProperty("Events").EnumerateArray())
                 _events.Enqueue(envelope);
         }
 
-        if (type is "StateUpdate" or "MatchStarted")
-            LatestUpdate = payload;
-
         _messages.Add(message);
         return true;
+    }
+
+    /// <summary>
+    /// 경기 상태를 클라이언트처럼 맞춘다(경기 시작의 전체 스냅샷에 상태 갱신의 차이를 적용). 차이로 온 상태 갱신에는 맞춘 상태를
+    /// Payload.Snapshot 에 채워 테스트가 메시지마다 상태를 바로 읽게 한다. 차이를 적용한 상태가 서버의 해시와 다르면 실패.
+    /// </summary>
+    private JsonElement WithSnapshot(JsonElement message, string json)
+    {
+        switch (ProtocolJson.DecodeServer(json))
+        {
+            case MatchStartedMessage started:
+                _snapshots.Reset(started.Snapshot);
+                return message;
+            case StateUpdateMessage update:
+                GameSnapshot? snapshot = _snapshots.Receive(update, out _);
+                Assert.True(snapshot != null, "상태 갱신의 차이를 적용한 상태가 서버의 해시와 다르다");
+                if (update.Snapshot != null)
+                {
+                    FullUpdates++;
+                    return message;
+                }
+
+                ChangeUpdates++;
+                JsonObject filled = JsonNode.Parse(json)!.AsObject();
+                filled["Payload"]!["Snapshot"] = JsonNode.Parse(ProtocolJson.ToTree(snapshot!).ToString(Newtonsoft.Json.Formatting.None));
+                return JsonDocument.Parse(filled.ToJsonString()).RootElement.Clone();
+            default:
+                return message;
+        }
     }
 
     public async ValueTask DisposeAsync()

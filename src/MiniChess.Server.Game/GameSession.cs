@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using MiniChess.Core.Common;
 using MiniChess.Core.Controller;
 using MiniChess.Core.Events;
+using MiniChess.Core.Snapshots;
 using MiniChess.Core.State;
 using MiniChess.Protocol;
 using MiniChess.Protocol.Connection;
@@ -37,6 +38,7 @@ internal enum GameSessionState
 ///     로그에 재현 기록(MatchRecord: 시드와 상태를 바꾼 일의 순서)을 남겨 MatchRecord.Replay 로 같은 오류를 다시 일으킬 수 있다.
 ///   - 서버 종료(Shutdown): 경기 중이면 승자 없이 무효 처리하고, 입장 대기 중이면 취소한다(이유는 ConnectionErrors.Maintenance). 오류가 아니므로 재현 기록은 남기지 않는다.
 /// 각 연결에는 자기 팀 시점으로 거른 스냅샷/이벤트만 보낸다(상대 덫, 포격 조준 칸, 배치 단계의 상대 배치 등은 빠진다).
+/// 스냅샷 전체는 경기 시작(다시 입장 포함) 때 보내고, 상태 갱신은 그 연결에 마지막으로 보낸 것과의 차이로 보낸다. 재동기화 요청이 오면 전체를 보낸다.
 /// 끝나면 연결을 닫고 GameHost 목록에서 빠진다. 보내기는 큐에 넣기만 하므로 잠금을 쥔 채 네트워크를 기다리지 않는다.
 /// 시간은 TimeProvider 로 잰다(테스트는 시간을 직접 넘긴다).
 /// </summary>
@@ -65,6 +67,9 @@ internal sealed class GameSession
 
         /// <summary>재접속을 기다리는 마감 시각. ReconnectTimer 가 있을 때만 뜻이 있다.</summary>
         public DateTimeOffset ReconnectDeadline { get; set; }
+
+        /// <summary>이 좌석에 마지막으로 보낸 스냅샷. 상태 갱신을 그것과의 차이로 보낸다. 연결이 바뀌면 경기 시작 메시지(전체)로 다시 잡는다.</summary>
+        public SnapshotSender Snapshots { get; } = new();
     }
 
     private readonly GameController _game;
@@ -222,6 +227,30 @@ internal sealed class GameSession
         }
     }
 
+    /// <summary>
+    /// 재동기화 요청: 그 연결이 차이를 적용한 상태가 서버와 어긋났다. 그 좌석에만 이벤트 없이 전체 상태를 보내고, 이후 차이는 그 상태에서 잰다.
+    /// 경기 중일 때만 답한다. 어긋남은 차이 계산이나 전송의 버그 신호라 경고로 남긴다.
+    /// </summary>
+    public async Task ResyncAsync(IGameClient from)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            Seat? seat = SeatOf(from);
+            if (seat == null || _state != GameSessionState.Running)
+                return;
+
+            _logger.LogWarning("Session {Session}: {Team} asked for a resync (its state did not match the changes)", Id, seat.Team);
+            seat.Snapshots.Reset();
+            SendViews("building a resync view", other => StateUpdate(other, Array.Empty<GameEvent>()), only: seat);
+            EndIfOver();
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
     /// <summary>연결이 끊겼다. 경기 전이면 좌석만 비운다(다시 들어올 수 있다). 경기 중이면 재접속을 기다리거나(유예가 있을 때) 바로 끊김으로 끝낸다.</summary>
     public async Task LeaveAsync(IGameClient from)
     {
@@ -302,10 +331,12 @@ internal sealed class GameSession
 
     private MatchStartedMessage MatchStarted(Seat seat)
     {
+        GameSnapshot snapshot = _game.GetSnapshot(seat.Team);
+        seat.Snapshots.SentFull(snapshot);
         return new MatchStartedMessage
         {
             YourTeam = seat.Team,
-            Snapshot = _game.GetSnapshot(seat.Team),
+            Snapshot = snapshot,
             TurnTimeLeftMs = TurnTimeLeftMs(),
             Players = _seats.Select(other => new MatchPlayer { Team = other.Team, Nickname = other.Player.Nickname, PlayerId = other.Player.PlayerId }).ToList(),
         };
@@ -522,12 +553,19 @@ internal sealed class GameSession
     private bool BroadcastUpdate(IReadOnlyList<GameEvent> events)
     {
         RestartTurnTimerIfNeeded();
-        return SendViews("building state updates", seat => new StateUpdateMessage
+        return SendViews("building state updates", seat => StateUpdate(seat, events));
+    }
+
+    /// <summary>그 좌석 시점의 상태 갱신. 상태는 그 좌석에 마지막으로 보낸 스냅샷과의 차이로 담는다(앞에 보낸 것이 없으면 전체).</summary>
+    private StateUpdateMessage StateUpdate(Seat seat, IReadOnlyList<GameEvent> events)
+    {
+        var update = new StateUpdateMessage
         {
             Events = _game.GetVisibleEvents(seat.Team, events).Select(ProtocolJson.Wrap).ToList(),
-            Snapshot = _game.GetSnapshot(seat.Team),
             TurnTimeLeftMs = TurnTimeLeftMs(),
-        });
+        };
+        seat.Snapshots.Fill(update, _game.GetSnapshot(seat.Team));
+        return update;
     }
 
     /// <summary>

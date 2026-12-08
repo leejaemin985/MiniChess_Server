@@ -119,6 +119,39 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         Assert.Empty(theirs.GetProperty("Snapshot").GetProperty("CellEffects").EnumerateArray());
     }
 
+    // 상태 갱신은 차이로 온다(TestClient 가 적용한 상태를 서버의 해시로 확인한다). 재동기화를 요청하면 그 연결에만 이벤트 없이 전체 상태가 오고,
+    // 그 뒤의 차이도 그 상태에 맞게 온다.
+    [Fact]
+    public async Task StateUpdates_AreChanges_AndResyncSendsTheFullState()
+    {
+        var (a, b, aStart, bStart) = await StartMatchAsync(_server);
+        await using var _a = a;
+        await using var _b = b;
+        await a.SendAsync(Placement(aStart, requestId: 1));
+        await b.SendAsync(Placement(bStart, requestId: 1));
+        await a.NextAsync("CommandResult");
+        await b.NextAsync("CommandResult");
+        JsonElement turnStarted = await a.NextEventAsync("TurnStartedEvent");
+        await b.NextEventAsync("TurnStartedEvent");
+        Assert.True(a.ChangeUpdates > 0);
+        Assert.Equal(0, a.FullUpdates);
+
+        await a.SendAsync(new ResyncMessage());
+        JsonElement full;
+        do
+            full = await a.NextAsync("StateUpdate");
+        while (full.GetProperty("Changes").ValueKind != JsonValueKind.Null);
+        Assert.Empty(full.GetProperty("Events").EnumerateArray());
+        Assert.Equal(1, a.FullUpdates);
+
+        bool aFirst = turnStarted.GetProperty("Team").GetString() == aStart.GetProperty("YourTeam").GetString();
+        int turnNumber = turnStarted.GetProperty("TurnNumber").GetInt32();
+        await (aFirst ? a : b).SendAsync(new EndTurnMessage { RequestId = 2, TurnNumber = turnNumber });
+        await a.NextEventAsync("TurnEndedEvent");
+        Assert.Equal(turnNumber + 1, ReadSnapshot(a.LatestUpdate!.Value).TurnNumber);
+        Assert.Equal(0, b.FullUpdates);
+    }
+
     // 잘못된 메시지는 그 메시지만 거절하고, 세션과 연결은 계속 동작한다.
     [Theory]
     [InlineData("{\"Type\":\"Move\",\"Payload\":{\"Destination\":{}}}")]

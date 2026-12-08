@@ -27,7 +27,7 @@
 | `src/MiniChess.Server/Entry/ConnectionRegistry.cs` | 지금 열린 연결 목록. 전체와 주소(IP)별 연결 수 제한, 서버를 끌 때 남은 연결 정리 |
 | `src/MiniChess.Server/Entry/EntryCheck.cs` | 첫 메시지 받기와 검사(종류, 프로토콜 버전, 설정 지문). 맞지 않으면 이유를 보내고 닫는다 |
 | `src/MiniChess.Server/Entry/GameEntry.cs` | 인게임 연결 하나의 수명(첫 메시지 검사 뒤): 토큰으로 입장 → 메시지 루프 → 퇴장 |
-| `src/MiniChess.Server/Entry/SeatMessages.cs` | 좌석에 들어간 인게임 연결의 메시지 처리(Ping, 명령을 좌석으로) |
+| `src/MiniChess.Server/Entry/SeatMessages.cs` | 좌석에 들어간 인게임 연결의 메시지 처리(Ping, 명령과 재동기화 요청을 좌석으로) |
 | `src/MiniChess.Server/Matches/Lobby.cs` | 로비 연결 하나의 수명(첫 메시지 검사 뒤): 짝짓기 → 기다리며 Ping 응답 → 퇴장 |
 | `src/MiniChess.Server/Matches/Matchmaker.cs` | 짝짓기 규칙. 방을 찾거나 만들고, 방이 차면 세션을 만들어 `GameAssigned` 를 보내고 로비 연결을 닫는다. 서버를 끌 때 기다리던 연결을 닫는다 |
 | `src/MiniChess.Server/Matches/RoomRegistry.cs` | 서버의 방 목록(기다리는 방). 방 코드, 사람, 종류로 찾는다. 방 코드 발급 |
@@ -43,8 +43,8 @@
 | `src/MiniChess.Server.Game/GameSessionOptions.cs` | 시간 제한(턴, 배치, 입장, 재접속 유예)과 경기 생성. 입장과 재접속 유예는 운영 설정, 턴과 배치는 Protocol 의 확정 값(테스트에서만 바꾼다) |
 | `src/MiniChess.Server.Game/MatchRecord.cs` | 재현 기록(시드 + 상태를 바꾼 일의 순서)과 다시 진행(`Replay`) |
 | `src/MiniChess.Server.Game/IGameClient.cs` | 세션이 아는 연결의 모양(보내기, 닫기) |
-| `tests/MiniChess.Server.Game.Tests/` | 인게임 단위 테스트. 가짜 연결(`FakeClient`)과 가짜 시계(`FakeTimeProvider`)로 소켓과 실제 대기 없이 돈다. `GameSessionTests`(세션 하나), `GameHostTests`(세션 수 제한, 서버 종료, 여러 세션 동시 진행) |
-| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `ClientEntryTests`(연결 수 제한, 첫 메시지 제한 시간, `/status`), `LobbyTests`(참가 검사, 닉네임, 짝짓기와 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(로비 → 인게임 연결로 경기 흐름, 재접속, 서버 종료). 소켓 없는 단위 테스트: `ConnectionRegistryTests`(연결 수 제한 규칙), `MatchmakerTests`(짝짓기 규칙, 닉네임 검사, PlayerId), `PlayerConnectionTests`(보내기 큐, 로그의 토큰과 키 가림). 테스트 서버는 보낸 쪽 주소가 없으므로, 주소가 필요한 테스트는 `ServerFactory.With(remoteAddress:)` 로 정한다 |
+| `tests/MiniChess.Server.Game.Tests/` | 인게임 단위 테스트. 가짜 연결(`FakeClient`)과 가짜 시계(`FakeTimeProvider`)로 소켓과 실제 대기 없이 돈다. `GameSessionTests`(세션 하나. 가짜 연결은 받은 상태 갱신의 차이를 클라이언트처럼 적용해 해시로 확인한다), `GameHostTests`(세션 수 제한, 서버 종료, 여러 세션 동시 진행) |
+| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `ClientEntryTests`(연결 수 제한, 첫 메시지 제한 시간, `/status`), `LobbyTests`(참가 검사, 닉네임, 짝짓기와 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(로비 → 인게임 연결로 경기 흐름, 상태 갱신의 차이와 재동기화, 재접속, 서버 종료. `TestClient` 는 차이로 온 상태 갱신에 맞춘 스냅샷을 채워 둔다). 소켓 없는 단위 테스트: `ConnectionRegistryTests`(연결 수 제한 규칙), `MatchmakerTests`(짝짓기 규칙, 닉네임 검사, PlayerId), `PlayerConnectionTests`(보내기 큐, 로그의 토큰과 키 가림). 테스트 서버는 보낸 쪽 주소가 없으므로, 주소가 필요한 테스트는 `ServerFactory.With(remoteAddress:)` 로 정한다 |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 |
 | `StartServer.bat` | 같은 네트워크(LAN)에서 열기. 포트 5055, 주소 `ws://<이 PC IP>:5055/ws` |
 
@@ -58,7 +58,7 @@
 3. **좌석에는 토큰으로만 들어간다.** 토큰을 가진 연결이 그 좌석(팀)의 주인이다. 토큰은 배정받은 사람에게만 보낸다(`GameAssigned`). 토큰 값은 로그에 남기지 않는다(`SessionToken`, `GameSessionTicket` 의 `ToString` 은 값을 숨기고, 연결의 메시지 본문 Debug 로그도 토큰 값을 가린다). 참가 메시지의 플레이어 키(`PlayerKey`)도 같은 비밀이라 Debug 로그에서 가린다.
 4. **코어 예외는 경기 무효로 바꾼다.** 경기를 바꾸는 코어 호출은 `Guard` 안에서, 시점(스냅샷, 이벤트) 만들기는 `SendViews` 안에서 한다. 새 진입점을 만들어도 이 둘을 거치게 한다. 무효 처리하면 로그에 재현 기록이 남는다(4장).
 5. **경기를 바꾸는 일은 모두 `MatchRecord.Run` 경로로 실행하고 재현 기록에 넣는다.** 서버가 시간 초과로 대신 하는 일(턴 종료, 무작위 배치)도 그 팀의 명령으로 낸다. 그래서 `Replay` 가 서버와 같은 경기를 만든다.
-6. **각 연결에는 자기 팀 시점만 보낸다.** 스냅샷은 `GetSnapshot(team)`, 이벤트는 `GetVisibleEvents(team, events)`. 상대 덫, 포격 조준 칸, 배치 단계의 상대 배치는 빠진다(숨김 규칙은 Core 의 `GameVisibility`, `GameProjection`).
+6. **각 연결에는 자기 팀 시점만 보낸다.** 스냅샷은 `GetSnapshot(team)`, 이벤트는 `GetVisibleEvents(team, events)`. 상대 덫, 포격 조준 칸, 배치 단계의 상대 배치는 빠진다(숨김 규칙은 Core 의 `GameVisibility`, `GameProjection`). 상태 갱신의 차이도 그 팀 시점의 스냅샷끼리 잰다(좌석마다 `SnapshotSender`).
 7. **경기 시드는 클라이언트에 보내지 않는다.** 무작위 배치 난수도 경기 시드와 따로 만든다(배치 결과로 시드를 좁히지 못하게).
 8. **참가와 입장은 버전과 설정이 같을 때만 받는다.** `JoinMatchMessage` 와 `EnterGameMessage` 의 `ProtocolVersion` 과 `ConfigHash` 가 서버와 다르면(`EntryCheck`), 또는 없는 방 코드, 없는 세션, 맞지 않는 토큰이면 연결 오류 코드(3장 "실패와 오류")를 보내고 닫는다. 자세한 이유는 서버 로그에만 남긴다.
 
@@ -86,13 +86,14 @@ WebSocket 접속 → 연결(`PlayerConnection`)로 감쌈 → 연결 목록에 �
 - **배정 뒤 들어오지 않음**: 짝지어지는 순간 한쪽이 끊겼거나 인게임 연결을 열지 못하면, 들어온 쪽은 `EnterTimeout` 동안 기다린 뒤 `MatchCancelled` 를 받는다.
 
 ### 인게임 연결 하나 (`/game`, `GameEntry.RunAsync`)
-`GameHost.Enter(세션 Id, 토큰)`(맞지 않으면 이유를 보내고 닫음) → 메시지 루프(`SeatMessages`: `Ping` 은 `Pong`, 명령은 좌석으로) → 끊기면 좌석에서 나간다.
+`GameHost.Enter(세션 Id, 토큰)`(맞지 않으면 이유를 보내고 닫음) → 메시지 루프(`SeatMessages`: `Ping` 은 `Pong`, 명령과 `Resync` 는 좌석으로) → 끊기면 좌석에서 나간다.
 
 ### 세션 하나 (`GameSession`)
 - **단계**: 입장 대기(`WaitingForPlayers`) → 경기 중(`Running`, 배치와 전투) → 끝(`Ended`). 끝나면 앉은 연결을 닫고 `GameHost` 목록에서 빠진다.
 - **입장**: 두 좌석이 모두 들어오면 경기 시작(`MatchStarted`)을 보내고 배치 시간을 잰다. 그 전의 명령에는 `NotReady` 로 답한다. 입장 전에 나가면 좌석만 비고 다시 들어올 수 있다. 좌석에 앞 연결이 남아 있어도 같은 토큰의 새 연결이 넘겨받고 앞 연결은 닫는다(망이 바뀌면 서버가 앞 연결을 끊긴 것으로 보기까지 무응답 제한만큼 걸린다. 그동안 거절하면 재접속이 실패한다). `EnterTimeout` 안에 다 들어오지 않으면 경기를 시작하지 않고 취소한다(코어 경기는 건드리지 않는다).
 - **명령**(`HandleAsync`): 요청 번호 확인 → `Guard(Apply)` → 바뀐 상태를 양쪽에 보냄(`BroadcastUpdate`) → 보낸 쪽에 결과(`CommandResult`). 상태가 결과보다 먼저 가야 보낸 쪽이 결과를 받을 때 이미 새 상태로 그려져 있다.
 - **요청 번호**: 같은 번호가 다시 오면 실행하지 않고 저장해 둔 결과를 다시 보내고, 더 작은 번호는 무시한다. 좌석에 새 연결이 앉으면(재접속) 1부터 다시 센다.
+- **상태 갱신의 차이**: 좌석마다 마지막으로 보낸 스냅샷(`SnapshotSender`)을 들고, 상태 갱신(`StateUpdate`)에는 그것과의 차이와 해시를 싣는다. 경기 시작과 재입장의 `MatchStarted`(전체)가 기준이다. 끊긴 좌석의 몫도 만들지만 보내지 않고, 돌아오면 `MatchStarted` 로 기준을 다시 잡는다. 클라이언트가 적용한 결과가 해시와 달라 `Resync`(`ResyncAsync`)를 보내면 그 좌석에만 이벤트 없이 전체 스냅샷을 보내고 경고 로그를 남긴다(차이 계산의 버그 신호). 경기 전과 끝난 뒤에는 답하지 않는다.
 - **턴 시간 초과**(`TurnTime`, 기본 `OnlineMatch.TurnTimeSeconds`): 그 팀 대신 턴 종료 명령을 낸다.
 - **배치 시간 초과**(`SetupTime`, 기본 `OnlineMatch.SetupTimeSeconds`): 아직 배치하지 않은 팀 대신 무작위 배치 명령을 낸다(`OnlineMatch.RandomPlacement`).
 - **끊김과 재접속**(`LeaveAsync`, `Enter`): 끊기면 재접속 유예(`ReconnectGrace`) 동안 좌석을 비워 두고, 남은 쪽에 `OpponentConnection`(끊김, 남은 유예)을 보낸다. 유예가 지나도 돌아오지 않으면 끊김으로 끝낸다. 전투 중이면 남은 쪽 승리, 배치 단계면 승자 없이 끝낸다. 유예 안에 같은 토큰으로 들어오면 그 좌석에 다시 앉히고 그 연결에만 지금 상태(`MatchStarted`)를 보낸 뒤 남은 쪽에 `OpponentConnection`(돌아옴)을 보낸다. 상대도 끊겨 있으면 돌아온 쪽에 그 사실을 보낸다. 끊긴 동안에도 턴 시간은 흐른다(일부러 끊어 시간을 끌지 못하게). 유예가 0 이면 끊기는 즉시 끝낸다.

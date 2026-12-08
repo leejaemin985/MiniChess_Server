@@ -6,6 +6,7 @@ using MiniChess.Core.Skills;
 using MiniChess.Core.Skills.Areas;
 using MiniChess.Core.Skills.Targeting;
 using MiniChess.Core.Snapshots;
+using MiniChess.Core.State;
 using MiniChess.Protocol;
 using MiniChess.Protocol.Connection;
 using MiniChess.Protocol.Requests;
@@ -261,6 +262,80 @@ public class GameSessionTests
 
         session.Time.Advance(TimeSpan.FromSeconds(5));
         Assert.Empty(session.P2.Events<GameEndedEvent>());
+        Assert.Equal(session.P2.Snapshot.TurnNumber, back.Snapshot.TurnNumber);
+    }
+
+    // 끊긴 동안의 상태 갱신은 그 좌석에 가지 않는다. 돌아오면 다시 받은 경기 시작 메시지(전체)를 기준으로 차이를 받는다.
+    [Fact]
+    public async Task Changes_AfterAReconnect_StartFromTheReconnectView()
+    {
+        TestSession session = TestSession.Started();
+        await session.PlaceBothAsync();
+        if (session.P1.Snapshot.CurrentTeam == Team.Player1)
+            await session.SeatOf(Team.Player1).HandleAsync(new EndTurnMessage { RequestId = 2, TurnNumber = session.P1.Snapshot.TurnNumber });
+        await session.SeatOf(Team.Player1).LeaveAsync();
+        await session.SeatOf(Team.Player2).HandleAsync(new EndTurnMessage { RequestId = 2, TurnNumber = session.P2.Snapshot.TurnNumber });
+
+        var back = new FakeClient("p1-back");
+        GameSeat seat = session.Enter(Team.Player1, back);
+        await seat.HandleAsync(new EndTurnMessage { RequestId = 1, TurnNumber = back.Snapshot.TurnNumber });
+
+        Assert.NotNull(back.Last<StateUpdateMessage>().Changes);
+        Assert.Equal(session.P2.Snapshot.TurnNumber, back.Snapshot.TurnNumber);
+        Assert.Equal(session.P2.Snapshot.CurrentTeam, back.Snapshot.CurrentTeam);
+    }
+
+    // 경기 시작은 전체 스냅샷으로, 그 뒤의 상태 갱신은 차이와 해시로 간다. 받은 쪽이 차이를 적용하면 서버의 상태가 된다(FakeClient 가 해시로 확인).
+    [Fact]
+    public async Task StateUpdates_AfterTheStart_CarryOnlyChanges()
+    {
+        TestSession session = TestSession.Started();
+        await session.PlaceBothAsync();
+
+        Assert.All(session.Clients, client =>
+        {
+            Assert.NotNull(client.Last<MatchStartedMessage>().Snapshot);
+            StateUpdateMessage update = client.Last<StateUpdateMessage>();
+            Assert.Null(update.Snapshot);
+            Assert.NotNull(update.Changes);
+            Assert.NotNull(update.SnapshotHash);
+            Assert.Equal(GamePhase.Battle, client.Snapshot.Phase);
+        });
+    }
+
+    // 재동기화 요청에는 그 좌석에만 이벤트 없이 전체 상태를 보내고, 이후 차이는 그 상태에서 잰다. 어긋남은 경고로 남긴다.
+    [Fact]
+    public async Task Resync_SendsTheFullStateToThatSeatOnly()
+    {
+        TestSession session = TestSession.Started();
+        await session.PlaceBothAsync();
+        int opponentReceived = session.P2.Received.Count;
+
+        await session.SeatOf(Team.Player1).ResyncAsync();
+
+        StateUpdateMessage full = session.P1.Last<StateUpdateMessage>();
+        Assert.NotNull(full.Snapshot);
+        Assert.Null(full.Changes);
+        Assert.Empty(full.Events);
+        Assert.Equal(opponentReceived, session.P2.Received.Count);
+        Assert.Contains(session.Logs.Messages, message => message.Contains("asked for a resync"));
+
+        Team current = session.P1.Snapshot.CurrentTeam;
+        await session.SeatOf(current).HandleAsync(new EndTurnMessage { RequestId = 2, TurnNumber = session.P1.Snapshot.TurnNumber });
+        Assert.NotNull(session.P1.Last<StateUpdateMessage>().Changes);
+        Assert.Equal(session.P2.Snapshot.TurnNumber, session.P1.Snapshot.TurnNumber);
+    }
+
+    // 경기 전의 재동기화 요청에는 답하지 않는다(아직 보낸 상태가 없다).
+    [Fact]
+    public async Task Resync_BeforeTheStart_IsIgnored()
+    {
+        var session = new TestSession();
+        GameSeat seat = session.Enter(Team.Player1, session.P1);
+
+        await seat.ResyncAsync();
+
+        Assert.Empty(session.P1.Received.OfType<StateUpdateMessage>());
     }
 
     // 끊긴 동안에도 턴 시간은 흐른다. 끊긴 쪽의 턴이면 시간이 다 되어 서버가 대신 턴을 끝낸다.

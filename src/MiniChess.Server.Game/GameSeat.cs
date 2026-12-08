@@ -24,6 +24,9 @@ public sealed class GameSeat
 
     public Task HandleAsync(CommandMessage command) => _session.HandleAsync(_client, command);
 
+    /// <summary>재동기화 요청(ResyncMessage): 경기 상태 전체를 다시 보낸다.</summary>
+    public Task ResyncAsync() => _session.ResyncAsync(_client);
+
     /// <summary>연결이 끊겼다. 같은 연결로 여러 번 불러도 한 번만 처리된다.</summary>
     public Task LeaveAsync() => _session.LeaveAsync(_client);
 }

@@ -5,10 +5,13 @@ using MiniChess.Protocol;
 
 namespace MiniChess.Server.Game.Tests.Support;
 
-/// <summary>세션에 앉는 가짜 연결. 받은 메시지를 객체 그대로 모으고, 닫혔는지 기억한다.</summary>
+/// <summary>세션에 앉는 가짜 연결. 받은 메시지를 객체 그대로 모으고, 경기 상태를 클라이언트처럼 맞추고, 닫혔는지 기억한다.</summary>
 internal sealed class FakeClient : IGameClient
 {
     private readonly List<ServerMessage> _received = new();
+    private readonly SnapshotReceiver _snapshots = new();
+    private GameSnapshot? _snapshot;
+    private string? _syncError;
 
     public FakeClient(string id)
     {
@@ -29,15 +32,42 @@ internal sealed class FakeClient : IGameClient
         }
     }
 
-    /// <summary>마지막으로 받은 경기 상태(MatchStarted 또는 StateUpdate 의 스냅샷).</summary>
-    public GameSnapshot Snapshot => Received
-        .Select(message => message switch { MatchStartedMessage started => started.Snapshot, StateUpdateMessage update => update.Snapshot, _ => null })
-        .Last(snapshot => snapshot != null)!;
+    /// <summary>
+    /// 마지막으로 받은 경기 상태. 받은 메시지를 서버가 보낸 대로 JSON 을 거쳐 읽고, 상태 갱신의 차이는 클라이언트처럼 적용한다.
+    /// 차이를 적용한 상태가 해시와 다르면 예외를 던진다.
+    /// </summary>
+    public GameSnapshot Snapshot
+    {
+        get
+        {
+            lock (_received)
+                return _snapshot ?? throw new InvalidOperationException(_syncError ?? $"{Id}: 받은 경기 상태가 없다");
+        }
+    }
 
     public void Send(ServerMessage message)
     {
         lock (_received)
+        {
             _received.Add(message);
+            Track(message);
+        }
+    }
+
+    private void Track(ServerMessage message)
+    {
+        switch (ProtocolJson.DecodeServer(ProtocolJson.Encode(message)))
+        {
+            case MatchStartedMessage started:
+                _snapshots.Reset(started.Snapshot);
+                _snapshot = started.Snapshot;
+                break;
+            case StateUpdateMessage update:
+                _snapshot = _snapshots.Receive(update, out _);
+                if (_snapshot == null)
+                    _syncError ??= $"{Id}: 상태 갱신의 차이를 적용한 상태가 서버의 해시와 다르다";
+                break;
+        }
     }
 
     public void Close(string reason) => ClosedWith ??= reason;
