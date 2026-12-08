@@ -29,6 +29,8 @@ internal enum GameSessionState
 ///   - 명령, 턴/배치 시간 초과, 끊김을 잠금으로 하나씩 처리한다(경기 상태는 이 세션만 바꾼다).
 ///   - 끊김: 재접속 유예(ReconnectGrace)가 0 이면 바로, 아니면 유예가 지나도 돌아오지 않을 때 끊김으로 끝낸다
 ///     (전투 중이면 남은 쪽 승리, 배치 단계면 승자 없음). 유예 안에 같은 토큰으로 들어오면 그 좌석에 다시 앉히고 지금 상태를 보낸다.
+///     상대에게는 끊김(남은 유예)과 돌아옴을 알린다. 끊긴 동안에도 턴 시간은 흐른다.
+///   - 같은 토큰의 새 연결은 좌석에 남은 앞 연결을 넘겨받는다(망이 바뀌면 서버가 앞 연결을 끊긴 것으로 보기까지 시간이 걸린다).
 ///   - 턴 시간 초과: 그 팀 대신 턴 종료 명령을 낸다. 배치 시간 초과: 아직 배치하지 않은 팀 대신 무작위 배치 명령을 낸다(OnlineMatch.RandomPlacement).
 ///   - 코어 예외: 상태가 처리 도중에 멈췄을 수 있으므로 경기를 무효 처리하고(승자 없음) 양쪽에 종료 이벤트와 이유(ConnectionErrors.MatchAborted)를 알린다.
 ///     경기를 바꾸는 코어 호출은 Guard 안에서, 시점(스냅샷, 이벤트) 만들기는 SendViews 안에서 하며, 둘 다 예외를 무효 처리로 바꾼다.
@@ -57,6 +59,9 @@ internal sealed class GameSession
         public ITimer? ReconnectTimer { get; set; }
 
         public int ReconnectRound { get; set; }
+
+        /// <summary>재접속을 기다리는 마감 시각. ReconnectTimer 가 있을 때만 뜻이 있다.</summary>
+        public DateTimeOffset ReconnectDeadline { get; set; }
     }
 
     private readonly GameController _game;
@@ -116,7 +121,8 @@ internal sealed class GameSession
     public string TokenOf(Team team) => _seats.Single(seat => seat.Team == team).Token.Value;
 
     /// <summary>
-    /// 토큰의 좌석에 연결을 앉힌다. 두 좌석이 다 차면 경기를 시작한다. 경기 중 끊겼던 좌석이면(재접속 유예 안) 그 연결에 지금 상태를 보낸다.
+    /// 토큰의 좌석에 연결을 앉힌다. 두 좌석이 다 차면 경기를 시작한다. 경기 중이면(재접속) 그 연결에 지금 상태를 보낸다.
+    /// 좌석에 앞 연결이 남아 있으면 새 연결이 넘겨받고 앞 연결은 닫는다(망이 바뀌면 앞 연결이 끊긴 것으로 보이기까지 시간이 걸린다).
     /// 들어갈 수 없으면 거절 사유를 돌려준다.
     /// </summary>
     public EnterResult Enter(string? token, IGameClient client)
@@ -131,7 +137,10 @@ internal sealed class GameSession
             if (seat == null)
                 return EnterResult.Denied("wrong token");
             if (seat.Client != null)
-                return EnterResult.Denied("seat taken");
+            {
+                _logger.LogInformation("Session {Session}: {Client} replaces {Previous} as {Team}", Id, client.Id, seat.Client.Id, seat.Team);
+                seat.Client.Close("replaced by a new connection");
+            }
 
             seat.Client = client;
             seat.LastRequestId = 0;
@@ -310,22 +319,46 @@ internal sealed class GameSession
         }
     }
 
+    /// <summary>끊긴 좌석의 재접속을 기다린다. 상대에게 끊겼다는 사실과 남은 시간을 알린다.</summary>
     private void WaitForReconnect(Seat seat)
     {
         int round = ++seat.ReconnectRound;
         seat.ReconnectTimer?.Dispose();
+        seat.ReconnectDeadline = _time.GetUtcNow() + _options.ReconnectGrace;
         seat.ReconnectTimer = _time.CreateTimer(_ => Fire(() => OnReconnectTimeoutAsync(seat, round), "reconnect timeout"),
             null, _options.ReconnectGrace, Timeout.InfiniteTimeSpan);
         _logger.LogInformation("Session {Session}: {Team} disconnected, waiting {Seconds}s to reconnect", Id, seat.Team, _options.ReconnectGrace.TotalSeconds);
+        OpponentOf(seat).Client?.Send(ConnectionOf(seat));
     }
 
-    /// <summary>끊겼던 좌석이 유예 안에 돌아왔다. 재접속 타이머를 멈추고 그 좌석에만 지금 상태를 보낸다.</summary>
+    /// <summary>
+    /// 경기 중인 좌석에 새 연결이 앉았다(끊겼다 돌아왔거나 앞 연결을 넘겨받음). 재접속 타이머를 멈추고 그 좌석에만 지금 상태를 보낸다.
+    /// 끊겼다 돌아온 것이면 상대에게 알리고, 상대가 끊겨 있으면 돌아온 쪽에 알린다.
+    /// </summary>
     private void Reconnect(Seat seat)
     {
+        bool wasAway = seat.ReconnectTimer != null;
         seat.ReconnectRound++;
         seat.ReconnectTimer?.Dispose();
         seat.ReconnectTimer = null;
-        SendViews("building the reconnect view", MatchStarted, only: seat);
+        if (!SendViews("building the reconnect view", MatchStarted, only: seat))
+            return;
+
+        Seat opponent = OpponentOf(seat);
+        if (wasAway)
+            opponent.Client?.Send(ConnectionOf(seat));
+        if (opponent.ReconnectTimer != null)
+            seat.Client?.Send(ConnectionOf(opponent));
+    }
+
+    /// <summary>그 좌석의 연결 상태를 상대에게 알리는 메시지(끊겨 있으면 재접속을 기다리는 남은 시간).</summary>
+    private OpponentConnectionMessage ConnectionOf(Seat seat)
+    {
+        if (seat.ReconnectTimer == null)
+            return new OpponentConnectionMessage { Connected = true };
+
+        int left = Math.Max(0, (int)(seat.ReconnectDeadline - _time.GetUtcNow()).TotalMilliseconds);
+        return new OpponentConnectionMessage { Connected = false, ReconnectTimeLeftMs = left };
     }
 
     private async Task OnReconnectTimeoutAsync(Seat seat, int round)
@@ -598,4 +631,6 @@ internal sealed class GameSession
     }
 
     private Seat? SeatOf(IGameClient client) => _seats.FirstOrDefault(seat => seat.Client == client);
+
+    private Seat OpponentOf(Seat seat) => _seats.Single(other => other != seat);
 }

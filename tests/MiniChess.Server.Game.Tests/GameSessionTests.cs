@@ -41,7 +41,7 @@ public class GameSessionTests
     }
 
     [Fact]
-    public void Enter_IsRejected_WithoutTheRightToken_OrIntoATakenSeat()
+    public void Enter_IsRejected_WithoutTheRightToken()
     {
         var session = new TestSession();
 
@@ -49,9 +49,6 @@ public class GameSessionTests
         Assert.Equal("wrong token", Denied(session.Host.Enter(session.Ticket.SessionId, "wrong", session.P1)));
         Assert.Equal("wrong token", Denied(session.Host.Enter(session.Ticket.SessionId, null, session.P1)));
         Assert.Equal("wrong token", Denied(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token + "x", session.P1)));
-
-        session.Enter(Team.Player1, session.P1);
-        Assert.Equal("seat taken", Denied(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token, new FakeClient("other"))));
     }
 
     /// <summary>입장 거절(EntryDenied)인지 확인하고 로그용 설명을 돌려준다.</summary>
@@ -182,14 +179,24 @@ public class GameSessionTests
 
     #region Disconnect and reconnect
 
-    // 재접속 유예가 없으면(기본) 끊기는 즉시 남은 쪽이 이기고, 세션이 끝나 같은 토큰으로도 들어올 수 없다.
+    // 끊기면 상대에게 끊김과 재접속을 기다리는 남은 시간을 알린다. 유예가 지나도 돌아오지 않으면 남은 쪽이 이기고,
+    // 세션이 끝나 같은 토큰으로도 들어올 수 없다.
     [Fact]
-    public async Task DisconnectInBattle_TheOpponentWins_AndTheSessionEnds()
+    public async Task DisconnectInBattle_TellsTheOpponent_AndTheOpponentWinsWhenTheGraceRunsOut()
     {
         TestSession session = TestSession.Started();
         await session.PlaceBothAsync();
+        TimeSpan grace = session.Options.ReconnectGrace;
 
         await session.SeatOf(Team.Player1).LeaveAsync();
+
+        OpponentConnectionMessage away = Assert.IsType<OpponentConnectionMessage>(session.P2.Received[^1]);
+        Assert.False(away.Connected);
+        Assert.Equal((int)grace.TotalMilliseconds, away.ReconnectTimeLeftMs);
+        session.Time.Advance(grace - TimeSpan.FromSeconds(1));
+        Assert.Empty(session.P2.Events<GameEndedEvent>());
+
+        session.Time.Advance(TimeSpan.FromSeconds(1));
 
         GameEndedEvent ended = session.P2.Events<GameEndedEvent>().Single();
         Assert.Equal(Team.Player2, ended.Winner);
@@ -199,36 +206,52 @@ public class GameSessionTests
         Assert.False(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token, new FakeClient("late")).IsEntered);
     }
 
-    // 배치 단계(전투 전)에 끊기면 승자 없이 끝난다. 싸우지 않고 이기는 것을 막는다.
+    // 배치 단계(전투 전)에 끊겨 돌아오지 않으면 승자 없이 끝난다. 싸우지 않고 이기는 것을 막는다.
     [Fact]
-    public async Task DisconnectDuringSetup_EndsWithoutAWinner()
+    public async Task DisconnectDuringSetup_NotComingBack_EndsWithoutAWinner()
     {
         TestSession session = TestSession.Started();
 
         await session.SeatOf(Team.Player1).LeaveAsync();
+        session.Time.Advance(session.Options.ReconnectGrace);
 
         GameEndedEvent ended = session.P2.Events<GameEndedEvent>().Single();
         Assert.Null(ended.Winner);
         Assert.Equal(GameEndReason.Disconnect, ended.Reason);
     }
 
-    // 유예 안에 같은 토큰으로 돌아오면 그 좌석에 다시 앉고 지금 상태를 받는다. 새 연결의 요청 번호는 1부터 다시 센다.
+    // 재접속 유예가 0 이면 기다리지 않고 끊기는 즉시 끝낸다(상대에게 끊김을 따로 알리지 않는다).
     [Fact]
-    public async Task WithAReconnectGrace_TheSameTokenRejoins_AndGetsTheCurrentState()
+    public async Task WithoutAReconnectGrace_DisconnectEndsTheMatchAtOnce()
     {
-        TestSession session = TestSession.Started(options => options.ReconnectGrace = TimeSpan.FromSeconds(30));
+        TestSession session = TestSession.Started(options => options.ReconnectGrace = TimeSpan.Zero);
+        await session.PlaceBothAsync();
+
+        await session.SeatOf(Team.Player1).LeaveAsync();
+
+        Assert.Equal(Team.Player2, session.P2.Events<GameEndedEvent>().Single().Winner);
+        Assert.Empty(session.P2.Received.OfType<OpponentConnectionMessage>());
+        Assert.Equal(0, session.Host.Count);
+    }
+
+    // 유예 안에 같은 토큰으로 돌아오면 그 좌석에 다시 앉고 지금 상태를 받는다. 상대는 돌아왔다는 알림을 받는다.
+    // 새 연결의 요청 번호는 1부터 다시 센다.
+    [Fact]
+    public async Task Reconnect_WithinTheGrace_RejoinsTheSeat_AndTellsTheOpponent()
+    {
+        TestSession session = TestSession.Started();
         await session.PlaceBothAsync();
         await session.SeatOf(Team.Player1).HandleAsync(new EndTurnMessage { RequestId = 3, TurnNumber = session.P1.Snapshot.TurnNumber });
         await session.SeatOf(Team.Player1).LeaveAsync();
-        session.Time.Advance(TimeSpan.FromSeconds(29));
-        Assert.Empty(session.P2.Events<GameEndedEvent>());
+        session.Time.Advance(session.Options.ReconnectGrace - TimeSpan.FromSeconds(1));
 
         var back = new FakeClient("p1-back");
         GameSeat seat = session.Enter(Team.Player1, back);
 
-        MatchStartedMessage resync = back.Last<MatchStartedMessage>();
+        MatchStartedMessage resync = Assert.IsType<MatchStartedMessage>(Assert.Single(back.Received));
         Assert.Equal(Team.Player1, resync.YourTeam);
         Assert.Equal(session.P2.Snapshot.TurnNumber, resync.Snapshot.TurnNumber);
+        Assert.True(Assert.IsType<OpponentConnectionMessage>(session.P2.Received[^1]).Connected);
         await seat.HandleAsync(new EndTurnMessage { RequestId = 1, TurnNumber = resync.Snapshot.TurnNumber });
         Assert.Equal(1, back.Last<CommandResultMessage>().RequestId);
 
@@ -236,18 +259,72 @@ public class GameSessionTests
         Assert.Empty(session.P2.Events<GameEndedEvent>());
     }
 
+    // 끊긴 동안에도 턴 시간은 흐른다. 끊긴 쪽의 턴이면 시간이 다 되어 서버가 대신 턴을 끝낸다.
     [Fact]
-    public async Task WithAReconnectGrace_NotComingBack_EndsByDisconnect()
+    public async Task TheTurnTimeKeepsRunning_WhileDisconnected()
     {
-        TestSession session = TestSession.Started(options => options.ReconnectGrace = TimeSpan.FromSeconds(30));
+        TestSession session = TestSession.Started(options =>
+        {
+            options.TurnTime = TimeSpan.FromSeconds(5);
+            options.ReconnectGrace = TimeSpan.FromSeconds(20);
+        });
         await session.PlaceBothAsync();
+        Team current = session.P1.Snapshot.CurrentTeam;
+        Team other = current == Team.Player1 ? Team.Player2 : Team.Player1;
+
+        await session.SeatOf(current).LeaveAsync();
+        session.Time.Advance(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(current, session.ClientOf(other).Events<TurnEndedEvent>().Single().Team);
+        Assert.Equal(other, session.ClientOf(other).Snapshot.CurrentTeam);
+        Assert.Empty(session.ClientOf(other).Events<GameEndedEvent>());
+    }
+
+    // 좌석에 앞 연결이 남아 있어도(망이 바뀌어 서버가 아직 끊긴 것으로 보지 못함) 같은 토큰의 새 연결이 넘겨받는다.
+    // 앞 연결은 닫히고 그 명령은 버린다. 끊긴 적이 없으므로 상대에게는 알리지 않는다.
+    [Fact]
+    public async Task NewConnection_WithTheSameToken_TakesOverTheSeat()
+    {
+        TestSession session = TestSession.Started();
+        await session.PlaceBothAsync();
+        int seenByOpponent = session.P2.Received.Count;
+
+        var fresh = new FakeClient("p1-fresh");
+        GameSeat seat = session.Enter(Team.Player1, fresh);
+
+        Assert.NotNull(session.P1.ClosedWith);
+        Assert.Equal(Team.Player1, Assert.IsType<MatchStartedMessage>(Assert.Single(fresh.Received)).YourTeam);
+        Assert.Equal(seenByOpponent, session.P2.Received.Count);
+
+        int seenByOld = session.P1.Received.Count;
+        await session.SeatOf(Team.Player1).HandleAsync(new EndTurnMessage { RequestId = 2, TurnNumber = fresh.Snapshot.TurnNumber });
+        Assert.Equal(seenByOld, session.P1.Received.Count);
+
+        await session.SeatOf(Team.Player1).LeaveAsync();
+        session.Time.Advance(session.Options.ReconnectGrace);
+        Assert.Empty(session.P2.Events<GameEndedEvent>());
+        Assert.Equal(1, session.Host.Count);
+        await seat.HandleAsync(new EndTurnMessage { RequestId = 1, TurnNumber = fresh.Snapshot.TurnNumber });
+        Assert.Equal(1, fresh.Last<CommandResultMessage>().RequestId);
+    }
+
+    // 상대도 끊겨 있을 때 돌아오면, 돌아온 쪽은 지금 상태에 이어 상대가 끊겼다는 것과 남은 시간을 받는다.
+    [Fact]
+    public async Task ReturningWhileTheOpponentIsAway_TellsTheReturner()
+    {
+        TestSession session = TestSession.Started();
+        await session.PlaceBothAsync();
+        await session.SeatOf(Team.Player2).LeaveAsync();
+        session.Time.Advance(TimeSpan.FromSeconds(5));
         await session.SeatOf(Team.Player1).LeaveAsync();
 
-        session.Time.Advance(TimeSpan.FromSeconds(30));
+        var back = new FakeClient("p1-back");
+        session.Enter(Team.Player1, back);
 
-        GameEndedEvent ended = session.P2.Events<GameEndedEvent>().Single();
-        Assert.Equal(Team.Player2, ended.Winner);
-        Assert.Equal(GameEndReason.Disconnect, ended.Reason);
+        Assert.IsType<MatchStartedMessage>(back.Received[0]);
+        OpponentConnectionMessage away = Assert.IsType<OpponentConnectionMessage>(back.Received[1]);
+        Assert.False(away.Connected);
+        Assert.Equal((int)(session.Options.ReconnectGrace - TimeSpan.FromSeconds(5)).TotalMilliseconds, away.ReconnectTimeLeftMs);
     }
 
     #endregion

@@ -65,7 +65,7 @@ public sealed class GameHost
         return new GameSessionTicket(session.Id, session.TokenOf(Team.Player1), session.TokenOf(Team.Player2));
     }
 
-    /// <summary>토큰의 좌석에 연결을 앉힌다. 없는 세션, 맞지 않는 토큰, 이미 찬 좌석, 끝난 경기면 거절 사유를 돌려준다.</summary>
+    /// <summary>토큰의 좌석에 연결을 앉힌다(앞 연결이 있으면 넘겨받는다). 없는 세션, 맞지 않는 토큰, 끝난 경기면 거절 사유를 돌려준다.</summary>
     public EnterResult Enter(string? sessionId, string? token, IGameClient client)
     {
         if (sessionId == null || !_sessions.TryGetValue(sessionId, out GameSession? session))

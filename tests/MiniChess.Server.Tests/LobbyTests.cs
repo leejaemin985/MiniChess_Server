@@ -169,7 +169,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
     [Fact]
     public async Task FullServer_RefusesTheNewcomer_AndTheWaiterKeepsWaiting()
     {
-        var server = _server.With(host: options => options.MaxSessions = 1);
+        var server = _server.With(game: options => options.ReconnectGrace = TimeSpan.Zero, host: options => options.MaxSessions = 1);
         var (a, b, _, _) = await StartMatchAsync(server);
         await using var _b = b;
         await using TestClient waiter = await TestClient.ConnectAsync(server);

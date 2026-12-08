@@ -7,6 +7,7 @@ using MiniChess.Protocol;
 using MiniChess.Protocol.Connection;
 using MiniChess.Protocol.Requests;
 using MiniChess.Server.Entry;
+using MiniChess.Server.Game;
 using MiniChess.Server.Tests.Support;
 using static MiniChess.Server.Tests.Support.MatchSteps;
 
@@ -28,7 +29,7 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
     [Fact]
     public async Task TwoPlayers_Join_Place_EndTurn_ThenDisconnectEndsGame()
     {
-        var (a, b, aStart, bStart) = await StartMatchAsync(_server);
+        var (a, b, aStart, bStart) = await StartMatchAsync(_server.With(game: ShortReconnectGrace));
         await using var _a = a;
         await using var _b = b;
 
@@ -76,8 +77,9 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         var restored = OnlineMatch.Restore(OnlineMatch.CreateConfig(), snapshot);
         Assert.Equal(8, restored.State.AllUnits().Count(unit => unit.IsOnBoard));
 
-        // 기다리던 쪽이 끊기면 턴을 가진 쪽 승리로 끝난다.
+        // 기다리던 쪽이 끊기면 상대에게 알리고, 재접속 유예 안에 돌아오지 않으면 턴을 가진 쪽 승리로 끝난다.
         await waiting.DisposeAsync();
+        Assert.False((await active.NextAsync("OpponentConnection")).GetProperty("Connected").GetBoolean());
         JsonElement ended = await active.NextEventAsync("GameEndedEvent");
         Assert.Equal(activeTeam, ended.GetProperty("Winner").GetString());
         Assert.Equal("Disconnect", ended.GetProperty("Reason").GetString());
@@ -142,7 +144,7 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
     [Fact]
     public async Task SilentConnection_TimesOut_AndOpponentWins()
     {
-        var server = _server.With(server: options => options.ConnectionTimeout = TimeSpan.FromMilliseconds(600));
+        var server = _server.With(game: ShortReconnectGrace, server: options => options.ConnectionTimeout = TimeSpan.FromMilliseconds(600));
         var (a, b, aStart, bStart) = await StartMatchAsync(server);
         await using var _a = a;
         await using var _b = b;
@@ -160,11 +162,11 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         Assert.Equal("Disconnect", ended.GetProperty("Reason").GetString());
     }
 
-    // 배치 단계(전투 전)에 끊기면 승자 없이 끝난다. 이미 끊긴 대기자와 짝지어져 싸우지 않고 이기는 것을 막는다.
+    // 배치 단계(전투 전)에 끊겨 돌아오지 않으면 승자 없이 끝난다. 이미 끊긴 대기자와 짝지어져 싸우지 않고 이기는 것을 막는다.
     [Fact]
     public async Task DisconnectDuringSetup_EndsWithoutAWinner()
     {
-        var (a, b, _, _) = await StartMatchAsync(_server);
+        var (a, b, _, _) = await StartMatchAsync(_server.With(game: ShortReconnectGrace));
         await using var _b = b;
 
         await a.DisposeAsync();
@@ -173,6 +175,42 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         Assert.Equal(JsonValueKind.Null, ended.GetProperty("Winner").ValueKind);
         Assert.Equal("Disconnect", ended.GetProperty("Reason").GetString());
     }
+
+    // 같은 세션 Id 와 토큰으로 새 인게임 연결을 열면 경기로 돌아온다. 앞 연결이 아직 열려 있어도(서버가 끊긴 것으로 보지 못함)
+    // 새 연결이 좌석을 넘겨받고 앞 연결은 닫힌다. 끊겼다 돌아오면 상대는 끊김(남은 유예)과 돌아옴을 알림으로 받는다.
+    [Fact]
+    public async Task SameToken_TakesOverTheSeat_AndReconnectsAfterADisconnect()
+    {
+        await using TestClient lobbyA = await TestClient.ConnectAsync(_server);
+        await using TestClient lobbyB = await TestClient.ConnectAsync(_server);
+        await lobbyA.SendAsync(Join());
+        await lobbyB.SendAsync(Join());
+        JsonElement assigned = await lobbyA.NextAsync("GameAssigned");
+        EnterGameMessage enterA = Enter(assigned.GetProperty("SessionId").GetString()!, assigned.GetProperty("SessionToken").GetString()!);
+        await using TestClient a = await TestClient.ConnectAsync(_server, ProtocolInfo.GamePath);
+        await a.SendAsync(enterA);
+        await using TestClient b = await EnterAssignedGameAsync(_server, lobbyB);
+        string? team = (await a.NextAsync("MatchStarted")).GetProperty("YourTeam").GetString();
+        await b.NextAsync("MatchStarted");
+
+        await using TestClient takeover = await TestClient.ConnectAsync(_server, ProtocolInfo.GamePath);
+        await takeover.SendAsync(enterA);
+        Assert.Equal(team, (await takeover.NextAsync("MatchStarted")).GetProperty("YourTeam").GetString());
+        await a.WaitClosedAsync();
+
+        await takeover.DisposeAsync();
+        JsonElement away = await b.NextAsync("OpponentConnection");
+        Assert.False(away.GetProperty("Connected").GetBoolean());
+        Assert.InRange(away.GetProperty("ReconnectTimeLeftMs").GetInt32(), 1, (int)new GameSessionOptions().ReconnectGrace.TotalMilliseconds);
+
+        await using TestClient back = await TestClient.ConnectAsync(_server, ProtocolInfo.GamePath);
+        await back.SendAsync(enterA);
+        Assert.Equal(team, (await back.NextAsync("MatchStarted")).GetProperty("YourTeam").GetString());
+        Assert.True((await b.NextAsync("OpponentConnection")).GetProperty("Connected").GetBoolean());
+    }
+
+    /// <summary>끊김으로 끝나는 것을 보는 테스트가 오래 기다리지 않게 재접속 유예를 줄인다.</summary>
+    private static void ShortReconnectGrace(GameSessionOptions options) => options.ReconnectGrace = TimeSpan.FromMilliseconds(300);
 
     // 서버를 끄면 연결을 끊기 전에 경기를 승자 없이 무효 처리하고 서버 점검을 알린다.
     // 짝을 기다리던 연결과 아직 첫 메시지를 보내지 않은 연결에도 알리고 닫는다.

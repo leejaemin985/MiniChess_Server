@@ -42,7 +42,7 @@
 | `src/MiniChess.Server.Game/MatchRecord.cs` | 재현 기록(시드 + 상태를 바꾼 일의 순서)과 다시 진행(`Replay`) |
 | `src/MiniChess.Server.Game/IGameClient.cs` | 세션이 아는 연결의 모양(보내기, 닫기) |
 | `tests/MiniChess.Server.Game.Tests/` | 인게임 단위 테스트. 가짜 연결(`FakeClient`)과 가짜 시계(`FakeTimeProvider`)로 소켓과 실제 대기 없이 돈다. `GameSessionTests`(세션 하나), `GameHostTests`(세션 수 제한, 서버 종료, 여러 세션 동시 진행) |
-| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `ClientEntryTests`(연결 수 제한, 첫 메시지 제한 시간, `/status`), `LobbyTests`(참가 검사, 짝짓기와 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(로비 → 인게임 연결로 경기 흐름, 서버 종료). 소켓 없는 단위 테스트: `ConnectionRegistryTests`(연결 수 제한 규칙), `MatchmakerTests`(짝짓기 규칙), `PlayerConnectionTests`(보내기 큐, 로그의 토큰 가림). 테스트 서버는 보낸 쪽 주소가 없으므로, 주소가 필요한 테스트는 `ServerFactory.With(remoteAddress:)` 로 정한다 |
+| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `ClientEntryTests`(연결 수 제한, 첫 메시지 제한 시간, `/status`), `LobbyTests`(참가 검사, 짝짓기와 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(로비 → 인게임 연결로 경기 흐름, 재접속, 서버 종료). 소켓 없는 단위 테스트: `ConnectionRegistryTests`(연결 수 제한 규칙), `MatchmakerTests`(짝짓기 규칙), `PlayerConnectionTests`(보내기 큐, 로그의 토큰 가림). 테스트 서버는 보낸 쪽 주소가 없으므로, 주소가 필요한 테스트는 `ServerFactory.With(remoteAddress:)` 로 정한다 |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 |
 | `StartServer.bat` | 같은 네트워크(LAN)에서 열기. 포트 5055, 주소 `ws://<이 PC IP>:5055/ws` |
 
@@ -87,12 +87,12 @@ WebSocket 접속 → 연결(`PlayerConnection`)로 감쌈 → 연결 목록에 �
 
 ### 세션 하나 (`GameSession`)
 - **단계**: 입장 대기(`WaitingForPlayers`) → 경기 중(`Running`, 배치와 전투) → 끝(`Ended`). 끝나면 앉은 연결을 닫고 `GameHost` 목록에서 빠진다.
-- **입장**: 두 좌석이 모두 들어오면 경기 시작(`MatchStarted`)을 보내고 배치 시간을 잰다. 그 전의 명령에는 `NotReady` 로 답한다. 입장 전에 나가면 좌석만 비고 다시 들어올 수 있다. `EnterTimeout` 안에 다 들어오지 않으면 경기를 시작하지 않고 취소한다(코어 경기는 건드리지 않는다).
+- **입장**: 두 좌석이 모두 들어오면 경기 시작(`MatchStarted`)을 보내고 배치 시간을 잰다. 그 전의 명령에는 `NotReady` 로 답한다. 입장 전에 나가면 좌석만 비고 다시 들어올 수 있다. 좌석에 앞 연결이 남아 있어도 같은 토큰의 새 연결이 넘겨받고 앞 연결은 닫는다(망이 바뀌면 서버가 앞 연결을 끊긴 것으로 보기까지 무응답 제한만큼 걸린다. 그동안 거절하면 재접속이 실패한다). `EnterTimeout` 안에 다 들어오지 않으면 경기를 시작하지 않고 취소한다(코어 경기는 건드리지 않는다).
 - **명령**(`HandleAsync`): 요청 번호 확인 → `Guard(Apply)` → 바뀐 상태를 양쪽에 보냄(`BroadcastUpdate`) → 보낸 쪽에 결과(`CommandResult`). 상태가 결과보다 먼저 가야 보낸 쪽이 결과를 받을 때 이미 새 상태로 그려져 있다.
 - **요청 번호**: 같은 번호가 다시 오면 실행하지 않고 저장해 둔 결과를 다시 보내고, 더 작은 번호는 무시한다. 좌석에 새 연결이 앉으면(재접속) 1부터 다시 센다.
 - **턴 시간 초과**(`TurnTime`, 기본 `OnlineMatch.TurnTimeSeconds`): 그 팀 대신 턴 종료 명령을 낸다.
 - **배치 시간 초과**(`SetupTime`, 기본 `OnlineMatch.SetupTimeSeconds`): 아직 배치하지 않은 팀 대신 무작위 배치 명령을 낸다(`OnlineMatch.RandomPlacement`).
-- **끊김**(`LeaveAsync`): 재접속 유예(`ReconnectGrace`)가 0(기본)이면 바로, 아니면 유예가 지나도 돌아오지 않을 때 끊김으로 끝낸다. 전투 중이면 남은 쪽 승리, 배치 단계면 승자 없이 끝낸다. 유예 안에 같은 토큰으로 들어오면 그 좌석에 다시 앉히고 그 연결에만 지금 상태(`MatchStarted`)를 보낸다.
+- **끊김과 재접속**(`LeaveAsync`, `Enter`): 끊기면 재접속 유예(`ReconnectGrace`) 동안 좌석을 비워 두고, 남은 쪽에 `OpponentConnection`(끊김, 남은 유예)을 보낸다. 유예가 지나도 돌아오지 않으면 끊김으로 끝낸다. 전투 중이면 남은 쪽 승리, 배치 단계면 승자 없이 끝낸다. 유예 안에 같은 토큰으로 들어오면 그 좌석에 다시 앉히고 그 연결에만 지금 상태(`MatchStarted`)를 보낸 뒤 남은 쪽에 `OpponentConnection`(돌아옴)을 보낸다. 상대도 끊겨 있으면 돌아온 쪽에 그 사실을 보낸다. 끊긴 동안에도 턴 시간은 흐른다(일부러 끊어 시간을 끌지 못하게). 유예가 0 이면 끊기는 즉시 끝낸다.
 - **경기 종료**: 마지막 상태를 보낸 뒤 앉은 연결을 닫는다. 클라이언트는 받은 상태로 종료를 알고 있으므로 끊김 안내를 띄우지 않는다.
 - **무효 처리**: 명령이나 시간 초과, 끊김을 처리하다 코어 예외가 나면 종료 이벤트(`GameEndReason.Aborted`)를 보내고(명령이면 결과는 `GameOver`), 세션을 끝낼 때(`EndIfOver`) 그 뒤에 `MatchAborted` 오류를 보낸다. 시점을 만들지 못한 경우는 종료 이벤트도 보낼 수 없어 `MatchAborted` 오류만 보내고 닫는다.
 - **끝난 뒤 도착한 명령**: 닫히는 중인 연결이 늦게 보낸 명령은 경기에 넣지 않고 `GameOver` 결과만 보낸다(취소된 세션의 경기는 시작하지 않은 채 남아 있다).
@@ -115,7 +115,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `TooManyConnections` | `ConnectionRegistry`(`MaxConnectionsPerAddress`) | 닫음 |
 | `Maintenance` | 서버 종료 세 단계 모두, 종료 중에 온 접속과 참가 | 닫음 |
 | `RoomNotFound` | `Matchmaker`(방 참가) | 닫음 |
-| `EntryDenied` | `GameHost.Enter`, `GameSession.Enter`(없는 세션, 끝난 경기, 맞지 않는 토큰, 이미 찬 좌석) | 닫음 |
+| `EntryDenied` | `GameHost.Enter`, `GameSession.Enter`(없는 세션, 끝난 경기, 맞지 않는 토큰) | 닫음 |
 | `MatchCancelled` | `GameSession`(`EnterTimeout` 안에 다 들어오지 않음) | 닫음 |
 | `MatchAborted` | `GameSession`(코어 예외로 무효 처리. 종료 이벤트 뒤에 보낸다) | 닫음 |
 | `InvalidMessage` | `Lobby`, `SeatMessages`(해석할 수 없거나 지금 받을 수 없는 메시지) | 그대로 |
@@ -130,7 +130,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 |---|---|---|---|
 | `GameHost:MaxSessions` | 100 | 동시에 둘 수 있는 세션 수(입장 대기 포함). 다 차면 새로 짝지어지는 쪽을 거절한다 | `GameHostOptions` |
 | `GameSession:EnterTimeout` | 15초 | 경기를 배정한 뒤 두 사람이 인게임 연결로 다 들어와야 하는 시간. 넘으면 취소한다 | `GameSessionOptions` |
-| `GameSession:ReconnectGrace` | 0 | 경기 중 끊긴 좌석이 같은 토큰으로 돌아올 수 있는 시간. 0 이면 끊기는 즉시 끝낸다 | `GameSessionOptions` |
+| `GameSession:ReconnectGrace` | 20초 | 경기 중 끊긴 좌석이 같은 토큰으로 돌아올 수 있는 시간. 끊긴 동안에도 턴 시간은 흐른다. 0 이면 끊기는 즉시 끝낸다 | `GameSessionOptions` |
 | `Server:SendTimeout` | 10초 | 보내기 하나의 제한 시간. 넘거나 보내기 큐가 넘치면 끊는다 | `ServerOptions` |
 | `Server:HandshakeTimeout` | 10초 | 접속한 뒤 첫 메시지(참가, 입장)를 보내야 하는 시간. 넘으면 끊는다 | `ServerOptions` |
 | `Server:MaxConnections` | 500 | 동시에 열어 둘 수 있는 연결 수(로비와 인게임 연결 모두). 넘으면 새 연결을 거절한다 | `ServerOptions` |

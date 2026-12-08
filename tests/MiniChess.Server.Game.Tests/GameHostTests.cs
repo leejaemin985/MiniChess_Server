@@ -14,7 +14,7 @@ public class GameHostTests
     [Fact]
     public async Task TryCreate_StopsAtMaxSessions_UntilOneEnds()
     {
-        var first = new TestSession(host: options => options.MaxSessions = 2);
+        var first = new TestSession(options => options.ReconnectGrace = TimeSpan.Zero, host: options => options.MaxSessions = 2);
         first.Another();
 
         Assert.Null(first.Host.TryCreate());
@@ -81,6 +81,7 @@ public class GameHostTests
                 await EndTurnAsync(session, requestId: 2 + turn);
             await session.SeatOf(Team.Player1).LeaveAsync();
         })));
+        host.Time.Advance(host.Options.ReconnectGrace);
 
         Assert.Equal(0, host.Host.Count);
         for (int i = 0; i < count; i++)

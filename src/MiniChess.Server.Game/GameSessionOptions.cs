@@ -22,7 +22,7 @@ public sealed class GameSessionOptions
     /// 경기 중 끊긴 좌석이 같은 토큰으로 다시 들어올 수 있는 시간. 지나도 돌아오지 않으면 끊김으로 끝낸다(전투 중이면 상대 승리).
     /// 0 이면 기다리지 않고 끊기는 즉시 끝낸다.
     /// </summary>
-    public TimeSpan ReconnectGrace { get; set; } = TimeSpan.Zero;
+    public TimeSpan ReconnectGrace { get; set; } = TimeSpan.FromSeconds(20);
 
     /// <summary>경기를 만든다(시드). 클라이언트와 같은 설정이어야 한다(ConfigHash).</summary>
     public Func<long, GameController> CreateGame { get; set; } = OnlineMatch.Create;
