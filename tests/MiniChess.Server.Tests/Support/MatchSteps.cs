@@ -1,0 +1,102 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc.Testing;
+using MiniChess.Core.Characters.Pieces;
+using MiniChess.Core.Common;
+using MiniChess.Core.Snapshots;
+using MiniChess.Protocol;
+
+namespace MiniChess.Server.Tests.Support;
+
+/// <summary>WebSocket 으로 경기를 진행하는 공용 단계: 빠른 대전으로 짝짓기, 배치, 덫 놓기, 받은 상태 읽기.</summary>
+public static class MatchSteps
+{
+    private static readonly string[] Lineup = { ChemistPiece.PieceId, ArcherPiece.PieceId, GardenerPiece.PieceId, ScythePiece.PieceId };
+
+    public static JoinMatchMessage Join(MatchMode mode = MatchMode.Quick, string? roomCode = null)
+    {
+        return new JoinMatchMessage { ProtocolVersion = ProtocolInfo.Version, ConfigHash = OnlineMatch.ConfigHash(), Mode = mode, RoomCode = roomCode };
+    }
+
+    /// <summary>두 클라이언트를 로비에 붙여 빠른 대전으로 경기를 시작한다(팀은 서버가 정한다).</summary>
+    public static async Task<(TestClient A, TestClient B, JsonElement AStart, JsonElement BStart)> StartMatchAsync(WebApplicationFactory<Program> server)
+    {
+        TestClient a = await TestClient.ConnectAsync(server);
+        TestClient b = await TestClient.ConnectAsync(server);
+        await a.SendAsync(Join());
+        await b.SendAsync(Join());
+
+        JsonElement aStart = await a.NextAsync("MatchStarted");
+        JsonElement bStart = await b.NextAsync("MatchStarted");
+        Assert.NotEqual(aStart.GetProperty("YourTeam").GetString(), bStart.GetProperty("YourTeam").GetString());
+        return (a, b, aStart, bStart);
+    }
+
+    /// <summary>받은 경기 시작 상태의 자기 시작 칸에 정해진 네 캐릭터를 놓는다.</summary>
+    public static PlaceUnitsMessage Placement(JsonElement matchStarted, int requestId)
+    {
+        JsonElement snapshot = matchStarted.GetProperty("Snapshot");
+        string team = matchStarted.GetProperty("YourTeam").GetString()!;
+        JsonElement player = snapshot.GetProperty("Players").EnumerateArray().Single(p => p.GetProperty("Team").GetString() == team);
+
+        return new PlaceUnitsMessage
+        {
+            RequestId = requestId,
+            TurnNumber = snapshot.GetProperty("TurnNumber").GetInt32(),
+            Placements = player.GetProperty("SpawnCells").EnumerateArray().Take(Lineup.Length)
+                .Select((cell, i) => new PlacementEntry
+                {
+                    CharacterId = Lineup[i],
+                    Position = new Position(cell.GetProperty("X").GetInt32(), cell.GetProperty("Y").GetInt32()),
+                })
+                .ToList(),
+        };
+    }
+
+    /// <summary>현재 턴 팀의 화학자로 시작 구역 바로 앞 칸에 덫을 놓고 결과를 기다린다.</summary>
+    public static async Task<JsonElement> UseTrapAsync(TestClient active, JsonElement turnStarted, JsonElement activeStart)
+    {
+        JsonElement chemist = active.LatestUpdate!.Value.GetProperty("Snapshot").GetProperty("Units").EnumerateArray()
+            .Single(unit => unit.GetProperty("CharacterId").GetString() == ChemistPiece.PieceId
+                && unit.GetProperty("Team").GetString() == turnStarted.GetProperty("Team").GetString());
+
+        await active.SendAsync(new UseSkillMessage
+        {
+            RequestId = 2,
+            TurnNumber = turnStarted.GetProperty("TurnNumber").GetInt32(),
+            UnitId = chemist.GetProperty("Id").GetInt32(),
+            SkillId = ChemistPiece.RootTrapId,
+            Targets = new List<Position> { InFrontOfTheSpawnZone(chemist.GetProperty("Position"), activeStart) },
+        });
+        return await active.NextAsync("CommandResult");
+    }
+
+    public static GameSnapshot ReadSnapshot(JsonElement stateUpdate)
+    {
+        var update = (StateUpdateMessage)ProtocolJson.DecodeServer(
+            JsonSerializer.Serialize(new { Type = "StateUpdate", Payload = stateUpdate }))!;
+        return update.Snapshot;
+    }
+
+    /// <summary>eventType 이벤트가 든 상태 변화가 나올 때까지 앞의 상태 변화를 넘긴다.</summary>
+    public static async Task<JsonElement> NextUpdateWithAsync(TestClient client, string eventType)
+    {
+        while (true)
+        {
+            JsonElement update = await client.NextAsync("StateUpdate");
+            if (EventTypesOf(update).Contains(eventType))
+                return update;
+        }
+    }
+
+    public static string[] EventTypesOf(JsonElement stateUpdate)
+    {
+        return stateUpdate.GetProperty("Events").EnumerateArray().Select(e => e.GetProperty("Type").GetString()!).ToArray();
+    }
+
+    /// <summary>position 과 같은 열에서 시작 구역 바로 앞의 빈 칸(프리셋 7x7 맵: Player1 은 y=2, Player2 는 y=4).</summary>
+    private static Position InFrontOfTheSpawnZone(JsonElement position, JsonElement matchStarted)
+    {
+        bool bottom = matchStarted.GetProperty("YourTeam").GetString() == nameof(Team.Player1);
+        return new Position(position.GetProperty("X").GetInt32(), bottom ? 2 : 4);
+    }
+}

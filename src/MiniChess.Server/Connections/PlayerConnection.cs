@@ -2,18 +2,18 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Threading.Channels;
 using MiniChess.Protocol;
-using MiniChess.Server.Matches;
+using MiniChess.Server.Game;
 
 namespace MiniChess.Server.Connections;
 
 /// <summary>
-/// 클라이언트 WebSocket 연결 하나. 텍스트 메시지 단위로 주고받는다.
+/// 클라이언트 WebSocket 연결 하나. 텍스트 메시지 단위로 주고받는다. 세션에는 IGameClient 로 넘어간다.
 ///   - 보내기: Send 는 보낼 메시지를 큐에 넣기만 하고 바로 돌아온다(경기 잠금을 쥔 채 네트워크를 기다리지 않는다).
 ///     보내기 루프가 하나씩 보내며, 제한 시간 안에 못 보내거나 큐가 넘치면(상대가 받지 않음) 연결을 끊는다.
-///   - 받기: 제한 시간(MatchOptions.ConnectionTimeout) 동안 아무 메시지도 오지 않으면 끊긴 것으로 본다.
+///   - 받기: 한 곳(연결의 메시지 루프)에서만 차례로 부른다. 제한 시간(ServerOptions.ConnectionTimeout) 동안 아무 메시지도 오지 않으면 끊긴 것으로 본다.
 /// 메시지 본문은 Debug 로그로만 남긴다(appsettings 에서 "MiniChess.Server.Connections": "Debug" 로 켠다).
 /// </summary>
-public sealed class PlayerConnection
+public sealed class PlayerConnection : IGameClient
 {
     /// <summary>로그에 남길 메시지 본문의 최대 길이. 넘으면 잘라서 남긴다.</summary>
     private const int MaxLoggedChars = 400;
@@ -23,9 +23,13 @@ public sealed class PlayerConnection
 
     private readonly WebSocket _socket;
     private readonly ILogger _logger;
-    private readonly MatchOptions _options;
+    private readonly ServerOptions _options;
     private readonly Channel<Outgoing> _outbox = Channel.CreateBounded<Outgoing>(MaxQueuedMessages);
     private readonly Task _sendLoop;
+
+    /// <summary>받기 버퍼와 여러 조각으로 온 메시지를 모으는 곳. 받기는 한 곳에서만 차례로 부르므로 메시지마다 새로 만들지 않는다.</summary>
+    private readonly byte[] _receiveBuffer = new byte[4096];
+    private readonly MemoryStream _message = new();
 
     /// <summary>닫기(Close/Flush/Abort)를 시작해 더는 메시지를 받지 않는다. 이후의 Send 는 끊지 않고 버린다.</summary>
     private volatile bool _closing;
@@ -35,7 +39,7 @@ public sealed class PlayerConnection
 
     public string Id { get; } = Guid.NewGuid().ToString("N")[..8];
 
-    public PlayerConnection(WebSocket socket, ILogger<PlayerConnection> logger, MatchOptions options)
+    public PlayerConnection(WebSocket socket, ILogger<PlayerConnection> logger, ServerOptions options)
     {
         _socket = socket;
         _logger = logger;
@@ -47,26 +51,25 @@ public sealed class PlayerConnection
     /// <summary>다음 텍스트 메시지. 연결이 끊겼거나, 닫혔거나, 제한 시간 동안 아무것도 오지 않았으면 null.</summary>
     public async Task<string?> ReceiveAsync(CancellationToken cancellationToken)
     {
-        var buffer = new byte[4096];
-        using var message = new MemoryStream();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_options.ConnectionTimeout);
+        _message.SetLength(0);
 
         try
         {
             while (true)
             {
-                WebSocketReceiveResult result = await _socket.ReceiveAsync(buffer, timeout.Token);
+                WebSocketReceiveResult result = await _socket.ReceiveAsync(_receiveBuffer, timeout.Token);
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
                     _logger.LogInformation("[{Connection}] closed by client", Id);
                     return null;
                 }
 
-                message.Write(buffer, 0, result.Count);
-                if (message.Length > ProtocolInfo.MaxMessageBytes)
+                _message.Write(_receiveBuffer, 0, result.Count);
+                if (_message.Length > ProtocolInfo.MaxMessageBytes)
                 {
-                    _logger.LogWarning("[{Connection}] message too large ({Bytes} bytes)", Id, message.Length);
+                    _logger.LogWarning("[{Connection}] message too large ({Bytes} bytes)", Id, _message.Length);
                     return null;
                 }
 
@@ -76,7 +79,7 @@ public sealed class PlayerConnection
                 if (result.MessageType != WebSocketMessageType.Text)
                     return null;
 
-                string text = Encoding.UTF8.GetString(message.ToArray());
+                string text = Encoding.UTF8.GetString(_message.GetBuffer(), 0, (int)_message.Length);
                 _logger.LogDebug("[{Connection}] <= {Message}", Id, Shorten(text));
                 return text;
             }
@@ -119,11 +122,13 @@ public sealed class PlayerConnection
         _outbox.Writer.TryComplete();
     }
 
-    /// <summary>보내기 루프가 남은 메시지를 다 보낼 때까지 기다린다(연결 처리를 끝내기 전에 호출).</summary>
+    /// <summary>
+    /// 남은 메시지를 다 보내고 닫을 때까지 기다린다(연결 처리를 끝내기 전에 호출). 아직 닫지 않았으면 여기서 닫는다.
+    /// 클라이언트가 먼저 닫았거나 끊긴 좌석이라 아무도 닫지 않은 연결도, 닫기에 답하지 않으면 클라이언트의 닫기가 오류로 끝난다.
+    /// </summary>
     public async Task FlushAsync()
     {
-        _closing = true;
-        _outbox.Writer.TryComplete();
+        Close("connection finished");
         await Task.WhenAny(_sendLoop, Task.Delay(_options.SendTimeout));
     }
 

@@ -2,8 +2,8 @@ using System.Net.WebSockets;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using MiniChess.Protocol;
+using MiniChess.Server;
 using MiniChess.Server.Connections;
-using MiniChess.Server.Matches;
 
 namespace MiniChess.Server.Tests;
 
@@ -15,7 +15,7 @@ public class PlayerConnectionTests
     public async Task SendAfterClose_IsDropped_AndQueuedMessagesStillGoOut()
     {
         var socket = new SlowSocket(TimeSpan.FromMilliseconds(100));
-        var connection = new PlayerConnection(socket, NullLogger<PlayerConnection>.Instance, new MatchOptions());
+        var connection = new PlayerConnection(socket, NullLogger<PlayerConnection>.Instance, new ServerOptions());
 
         connection.Send(new ErrorMessage { Message = "game ended" });
         connection.Close("game over");
@@ -28,19 +28,33 @@ public class PlayerConnectionTests
         Assert.Equal("game over", socket.ClosedWith);
     }
 
+    // 클라이언트가 먼저 닫았으면(아무도 Close 하지 않은 연결) 연결 처리를 끝낼 때 닫기에 답한다.
+    [Fact]
+    public async Task Flush_AnswersTheClientsClose()
+    {
+        var socket = new SlowSocket(TimeSpan.Zero, WebSocketState.CloseReceived);
+        var connection = new PlayerConnection(socket, NullLogger<PlayerConnection>.Instance, new ServerOptions());
+
+        await connection.FlushAsync();
+
+        Assert.False(socket.Aborted);
+        Assert.NotNull(socket.ClosedWith);
+    }
+
     /// <summary>보내기마다 지연이 있는 소켓. 보낸 메시지와 닫기/강제 종료를 기록한다.</summary>
     private sealed class SlowSocket : WebSocket
     {
         private readonly TimeSpan _delay;
-        private WebSocketState _state = WebSocketState.Open;
+        private WebSocketState _state;
 
         public List<string> Sent { get; } = new();
         public string? ClosedWith { get; private set; }
         public bool Aborted { get; private set; }
 
-        public SlowSocket(TimeSpan delay)
+        public SlowSocket(TimeSpan delay, WebSocketState state = WebSocketState.Open)
         {
             _delay = delay;
+            _state = state;
         }
 
         public override WebSocketCloseStatus? CloseStatus => null;

@@ -1,0 +1,292 @@
+using MiniChess.Core.Characters.Pieces;
+using MiniChess.Core.Common;
+using MiniChess.Core.Controller;
+using MiniChess.Core.Events;
+using MiniChess.Core.Skills;
+using MiniChess.Core.Skills.Areas;
+using MiniChess.Core.Skills.Targeting;
+using MiniChess.Core.Snapshots;
+using MiniChess.Protocol;
+using MiniChess.Server.Game.Tests.Support;
+
+namespace MiniChess.Server.Game.Tests;
+
+/// <summary>
+/// 인게임 세션: 토큰 입장, 경기 시작, 시간 초과, 끊김과 재접속, 코어 예외.
+/// 가짜 연결과 가짜 시계로 소켓과 실제 대기 없이 본다(WebSocket 흐름은 MiniChess.Server.Tests).
+/// </summary>
+public class GameSessionTests
+{
+    #region Enter
+
+    // 두 좌석이 다 들어와야 경기가 시작되고, 각자 자기 팀 시점의 상태와 배치 남은 시간을 받는다.
+    [Fact]
+    public void BothSeatsEntered_StartsTheMatch_WithEachTeamsView()
+    {
+        var session = new TestSession();
+
+        session.Enter(Team.Player1, session.P1);
+        Assert.Empty(session.P1.Received);
+        session.Enter(Team.Player2, session.P2);
+
+        foreach (Team team in new[] { Team.Player1, Team.Player2 })
+        {
+            MatchStartedMessage started = session.ClientOf(team).Last<MatchStartedMessage>();
+            Assert.Equal(team, started.YourTeam);
+            Assert.Equal(team, started.Snapshot.Viewer);
+            Assert.Equal((int)session.Options.SetupTime.TotalMilliseconds, started.TurnTimeLeftMs);
+        }
+    }
+
+    [Fact]
+    public void Enter_IsRejected_WithoutTheRightToken_OrIntoATakenSeat()
+    {
+        var session = new TestSession();
+
+        Assert.Contains("찾을 수 없", session.Host.Enter("unknown", session.Ticket.Player1Token, session.P1).Rejection);
+        Assert.Contains("권한", session.Host.Enter(session.Ticket.SessionId, "wrong", session.P1).Rejection);
+        Assert.Contains("권한", session.Host.Enter(session.Ticket.SessionId, null, session.P1).Rejection);
+        Assert.Contains("권한", session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token + "x", session.P1).Rejection);
+
+        session.Enter(Team.Player1, session.P1);
+        Assert.Contains("이미 입장", session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token, new FakeClient("other")).Rejection);
+    }
+
+    [Fact]
+    public async Task Command_BeforeTheOpponentEnters_IsRejected()
+    {
+        var session = new TestSession();
+        GameSeat seat = session.Enter(Team.Player1, session.P1);
+
+        await seat.HandleAsync(new EndTurnMessage { RequestId = 1 });
+
+        Assert.IsType<ErrorMessage>(Assert.Single(session.P1.Received));
+    }
+
+    // 입장 시간 안에 두 좌석이 다 차지 않으면 경기를 시작하지 않고 취소한다. 남은 토큰으로는 더 들어올 수 없다.
+    [Fact]
+    public void EnterTimeout_CancelsTheSession()
+    {
+        var session = new TestSession();
+        session.Enter(Team.Player1, session.P1);
+
+        session.Time.Advance(session.Options.EnterTimeout);
+
+        Assert.Contains("취소", session.P1.Last<ErrorMessage>().Message);
+        Assert.NotNull(session.P1.ClosedWith);
+        Assert.Equal(0, session.Host.Count);
+        Assert.False(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player2Token, session.P2).IsEntered);
+    }
+
+    // 경기 전에 나가면 좌석만 비고, 같은 토큰으로 다시 들어올 수 있다.
+    [Fact]
+    public async Task LeavingBeforeTheStart_FreesTheSeat_ForTheSameToken()
+    {
+        var session = new TestSession();
+        await session.Enter(Team.Player1, session.P1).LeaveAsync();
+        var back = new FakeClient("p1-back");
+
+        session.Enter(Team.Player1, back);
+        session.Enter(Team.Player2, session.P2);
+
+        Assert.Equal(Team.Player1, back.Last<MatchStartedMessage>().YourTeam);
+        Assert.Empty(session.P1.Received);
+    }
+
+    #endregion
+
+    #region Timeouts
+
+    // 배치 시간이 다 되면 배치하지 않은 팀을 무작위로 배치하고 전투가 시작된다(먼저 배치한 팀의 배치는 그대로).
+    [Fact]
+    public async Task SetupTimeout_PlacesTheRemainingTeamAtRandom_AndStartsTheBattle()
+    {
+        TestSession session = TestSession.Started();
+        await session.SeatOf(Team.Player1).HandleAsync(session.Placement(Team.Player1, requestId: 1));
+
+        session.Time.Advance(session.Options.SetupTime);
+
+        Assert.Single(session.P2.Events<TurnStartedEvent>());
+        IReadOnlyList<UnitSnapshot> units = session.P2.Snapshot.Units;
+        Assert.Equal(8, units.Count(unit => unit.Position.HasValue));
+        Assert.Contains(units, unit => unit.Team == Team.Player1 && unit.CharacterId == ChemistPiece.PieceId);
+    }
+
+    // 턴 시간이 다 되면 서버가 그 팀 대신 턴을 끝낸다. 그 전에는 끝내지 않는다.
+    [Fact]
+    public async Task TurnTimeout_EndsTheTurnOfTheTeamOnTurn()
+    {
+        TestSession session = TestSession.Started();
+        await session.PlaceBothAsync();
+        Team first = session.P1.Events<TurnStartedEvent>().Single().Team;
+
+        session.Time.Advance(session.Options.TurnTime - TimeSpan.FromMilliseconds(1));
+        Assert.Empty(session.P1.Events<TurnEndedEvent>());
+        session.Time.Advance(TimeSpan.FromMilliseconds(1));
+
+        Assert.All(session.Clients, client => Assert.Equal(first, client.Events<TurnEndedEvent>().Single().Team));
+    }
+
+    // 시간 초과를 처리하다 코어가 예외를 던져도(시작 칸이 모자라 무작위 배치 불가) 배치 단계에 멈추지 않고 경기를 무효 처리해 양쪽에 알린다.
+    [Fact]
+    public void SetupTimeoutError_AbortsTheMatch()
+    {
+        TestSession session = TestSession.Started(options => options.CreateGame = GameWithTooFewSpawnCells);
+
+        session.Time.Advance(session.Options.SetupTime);
+
+        foreach (FakeClient client in session.Clients)
+        {
+            Assert.Equal(GameEndReason.Aborted, client.Events<GameEndedEvent>().Single().Reason);
+            Assert.NotNull(client.ClosedWith);
+        }
+
+        Assert.Equal(0, session.Host.Count);
+    }
+
+    /// <summary>팀당 유닛 수가 시작 칸보다 많아 무작위 배치(OnlineMatch.RandomPlacement)가 예외를 던지는 경기.</summary>
+    private static GameController GameWithTooFewSpawnCells(long seed)
+    {
+        GameConfig config = OnlineMatch.CreateConfig(seed);
+        config.Rules.Match.UnitsPerTeam = 99;
+        return GameController.Create(config);
+    }
+
+    #endregion
+
+    #region Disconnect and reconnect
+
+    // 재접속 유예가 없으면(기본) 끊기는 즉시 남은 쪽이 이기고, 세션이 끝나 같은 토큰으로도 들어올 수 없다.
+    [Fact]
+    public async Task DisconnectInBattle_TheOpponentWins_AndTheSessionEnds()
+    {
+        TestSession session = TestSession.Started();
+        await session.PlaceBothAsync();
+
+        await session.SeatOf(Team.Player1).LeaveAsync();
+
+        GameEndedEvent ended = session.P2.Events<GameEndedEvent>().Single();
+        Assert.Equal(Team.Player2, ended.Winner);
+        Assert.Equal(GameEndReason.Disconnect, ended.Reason);
+        Assert.NotNull(session.P2.ClosedWith);
+        Assert.Equal(0, session.Host.Count);
+        Assert.False(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token, new FakeClient("late")).IsEntered);
+    }
+
+    // 배치 단계(전투 전)에 끊기면 승자 없이 끝난다. 싸우지 않고 이기는 것을 막는다.
+    [Fact]
+    public async Task DisconnectDuringSetup_EndsWithoutAWinner()
+    {
+        TestSession session = TestSession.Started();
+
+        await session.SeatOf(Team.Player1).LeaveAsync();
+
+        GameEndedEvent ended = session.P2.Events<GameEndedEvent>().Single();
+        Assert.Null(ended.Winner);
+        Assert.Equal(GameEndReason.Disconnect, ended.Reason);
+    }
+
+    // 유예 안에 같은 토큰으로 돌아오면 그 좌석에 다시 앉고 지금 상태를 받는다. 새 연결의 요청 번호는 1부터 다시 센다.
+    [Fact]
+    public async Task WithAReconnectGrace_TheSameTokenRejoins_AndGetsTheCurrentState()
+    {
+        TestSession session = TestSession.Started(options => options.ReconnectGrace = TimeSpan.FromSeconds(30));
+        await session.PlaceBothAsync();
+        await session.SeatOf(Team.Player1).HandleAsync(new EndTurnMessage { RequestId = 3, TurnNumber = session.P1.Snapshot.TurnNumber });
+        await session.SeatOf(Team.Player1).LeaveAsync();
+        session.Time.Advance(TimeSpan.FromSeconds(29));
+        Assert.Empty(session.P2.Events<GameEndedEvent>());
+
+        var back = new FakeClient("p1-back");
+        GameSeat seat = session.Enter(Team.Player1, back);
+
+        MatchStartedMessage resync = back.Last<MatchStartedMessage>();
+        Assert.Equal(Team.Player1, resync.YourTeam);
+        Assert.Equal(session.P2.Snapshot.TurnNumber, resync.Snapshot.TurnNumber);
+        await seat.HandleAsync(new EndTurnMessage { RequestId = 1, TurnNumber = resync.Snapshot.TurnNumber });
+        Assert.Equal(1, back.Last<CommandResultMessage>().RequestId);
+
+        session.Time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Empty(session.P2.Events<GameEndedEvent>());
+    }
+
+    [Fact]
+    public async Task WithAReconnectGrace_NotComingBack_EndsByDisconnect()
+    {
+        TestSession session = TestSession.Started(options => options.ReconnectGrace = TimeSpan.FromSeconds(30));
+        await session.PlaceBothAsync();
+        await session.SeatOf(Team.Player1).LeaveAsync();
+
+        session.Time.Advance(TimeSpan.FromSeconds(30));
+
+        GameEndedEvent ended = session.P2.Events<GameEndedEvent>().Single();
+        Assert.Equal(Team.Player2, ended.Winner);
+        Assert.Equal(GameEndReason.Disconnect, ended.Reason);
+    }
+
+    #endregion
+
+    #region Core errors
+
+    // 코어가 명령 처리 중 예외를 던지면 경기를 무효 처리하고 양쪽에 알린다.
+    // 로그에 남은 재현 기록으로 경기를 다시 진행하면 같은 예외가 난다.
+    [Fact]
+    public async Task CoreException_AbortsTheMatch_AndLogsAReplayThatReproducesIt()
+    {
+        TestSession session = TestSession.Started(options => options.CreateGame = GameWithExplodingTrap);
+        await session.PlaceBothAsync();
+        Team active = session.P1.Snapshot.CurrentTeam;
+        FakeClient client = session.ClientOf(active);
+        UnitSnapshot chemist = client.Snapshot.Units.Single(unit => unit.Team == active && unit.CharacterId == ChemistPiece.PieceId);
+
+        await session.SeatOf(active).HandleAsync(new UseSkillMessage
+        {
+            RequestId = 2,
+            TurnNumber = client.Snapshot.TurnNumber,
+            UnitId = chemist.Id,
+            SkillId = ChemistPiece.RootTrapId,
+            Targets = new List<Position> { InFrontOfTheSpawnZone(chemist.Position!.Value, active) },
+        });
+
+        Assert.Equal(CommandOutcome.ServerError, client.Last<CommandResultMessage>().Reason);
+        foreach (FakeClient each in session.Clients)
+        {
+            GameEndedEvent ended = each.Events<GameEndedEvent>().Single();
+            Assert.Equal(GameEndReason.Aborted, ended.Reason);
+            Assert.Null(ended.Winner);
+        }
+
+        const string marker = "replay=";
+        string replay = session.Logs.Messages.Where(message => message.Contains(marker)).Select(message => message[(message.IndexOf(marker) + marker.Length)..]).Single();
+        var thrown = Assert.Throws<InvalidOperationException>(() => MatchRecord.Replay(replay, GameWithExplodingTrap));
+        Assert.Equal("boom", thrown.Message);
+    }
+
+    private sealed class ExplodingEffect : SkillEffect
+    {
+        public override void Apply(SkillContext context) => throw new InvalidOperationException("boom");
+    }
+
+    /// <summary>화학자의 덫 스킬이 실행 도중 예외를 던지는 경기.</summary>
+    private static GameController GameWithExplodingTrap(long seed)
+    {
+        GameConfig config = OnlineMatch.CreateConfig(seed);
+        var skills = new SkillCatalog();
+        foreach (SkillDefinition skill in config.Skills.All.Where(skill => skill.Id != ChemistPiece.RootTrapId))
+            skills.Add(skill);
+        skills.Add(new SkillDefinition(
+            ChemistPiece.RootTrapId, "폭발", 1,
+            new CellTargeting(2, CellRequirement.Empty), PatternArea.SingleCell, new SkillEffect[] { new ExplodingEffect() }));
+
+        config.Skills = skills;
+        return GameController.Create(config);
+    }
+
+    /// <summary>position 과 같은 열에서 시작 구역 바로 앞의 빈 칸(프리셋 7x7 맵: Player1 은 y=2, Player2 는 y=4).</summary>
+    private static Position InFrontOfTheSpawnZone(Position position, Team team)
+    {
+        return new Position(position.X, team == Team.Player1 ? 2 : 4);
+    }
+
+    #endregion
+}

@@ -1,0 +1,542 @@
+using Microsoft.Extensions.Logging;
+using MiniChess.Core.Common;
+using MiniChess.Core.Controller;
+using MiniChess.Core.Events;
+using MiniChess.Core.State;
+using MiniChess.Protocol;
+
+namespace MiniChess.Server.Game;
+
+/// <summary>세션의 단계.</summary>
+internal enum GameSessionState
+{
+    /// <summary>좌석이 다 차기를 기다린다. 경기 시간은 아직 재지 않는다.</summary>
+    WaitingForPlayers,
+
+    /// <summary>경기 중(배치와 전투).</summary>
+    Running,
+
+    /// <summary>끝났다(경기 종료, 또는 입장 시간 초과로 취소). 연결을 닫았고 더는 들어올 수 없다.</summary>
+    Ended,
+}
+
+/// <summary>
+/// 인게임 세션: 경기 하나. 코어 GameController 를 소유하고, 좌석(팀)마다 토큰을 만들어 그 토큰으로 들어온 연결만 받는다.
+/// 로비를 모른다. 누가 세션을 만들었든 토큰을 가진 연결이 그 좌석의 주인이다. 밖에서는 GameHost 와 GameSeat 으로만 다룬다.
+///   - 입장: 두 좌석이 모두 들어오면 경기 시작을 보내고 배치 시간을 잰다. EnterTimeout 안에 다 들어오지 않으면 취소한다.
+///   - 명령, 턴/배치 시간 초과, 끊김을 잠금으로 하나씩 처리한다(경기 상태는 이 세션만 바꾼다).
+///   - 끊김: 재접속 유예(ReconnectGrace)가 0 이면 바로, 아니면 유예가 지나도 돌아오지 않을 때 끊김으로 끝낸다
+///     (전투 중이면 남은 쪽 승리, 배치 단계면 승자 없음). 유예 안에 같은 토큰으로 들어오면 그 좌석에 다시 앉히고 지금 상태를 보낸다.
+///   - 턴 시간 초과: 그 팀 대신 턴 종료 명령을 낸다. 배치 시간 초과: 아직 배치하지 않은 팀 대신 무작위 배치 명령을 낸다(OnlineMatch.RandomPlacement).
+///   - 코어 예외: 상태가 처리 도중에 멈췄을 수 있으므로 경기를 무효 처리하고(승자 없음) 양쪽에 알린다.
+///     경기를 바꾸는 코어 호출은 Guard 안에서, 시점(스냅샷, 이벤트) 만들기는 SendViews 안에서 하며, 둘 다 예외를 무효 처리로 바꾼다.
+///     로그에 재현 기록(MatchRecord: 시드와 상태를 바꾼 일의 순서)을 남겨 MatchRecord.Replay 로 같은 오류를 다시 일으킬 수 있다.
+/// 각 연결에는 자기 팀 시점으로 거른 스냅샷/이벤트만 보낸다(상대 덫, 포격 조준 칸, 배치 단계의 상대 배치 등은 빠진다).
+/// 끝나면 연결을 닫고 GameHost 목록에서 빠진다. 보내기는 큐에 넣기만 하므로 잠금을 쥔 채 네트워크를 기다리지 않는다.
+/// 시간은 TimeProvider 로 잰다(테스트는 시간을 직접 넘긴다).
+/// </summary>
+internal sealed class GameSession
+{
+    private sealed class Seat
+    {
+        public required Team Team { get; init; }
+        public required SessionToken Token { get; init; }
+
+        /// <summary>지금 이 좌석에 앉은 연결. 아직 들어오지 않았거나 끊겼으면 null.</summary>
+        public IGameClient? Client { get; set; }
+
+        /// <summary>처리한 마지막 요청 번호. 같은 번호가 다시 오면 저장해 둔 결과를 다시 보내고, 더 작은 번호는 무시한다. 연결이 바뀌면 처음부터 센다.</summary>
+        public int LastRequestId { get; set; }
+
+        public CommandResultMessage? LastResult { get; set; }
+
+        /// <summary>끊긴 뒤 재접속을 기다리는 타이머와 그 차례. 차례가 바뀌었으면(돌아왔다 다시 끊김) 앞의 타이머는 아무것도 하지 않는다.</summary>
+        public ITimer? ReconnectTimer { get; set; }
+
+        public int ReconnectRound { get; set; }
+    }
+
+    private const string AbortedNotice = "서버 오류로 경기가 무효 처리되었습니다";
+    private const string CancelledNotice = "상대가 입장하지 않아 경기가 취소되었습니다";
+
+    private readonly GameController _game;
+    private readonly Seat[] _seats;
+    private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly GameSessionOptions _options;
+    private readonly TimeProvider _time;
+    private readonly ILogger _logger;
+    private readonly Action<GameSession> _onEnded;
+
+    /// <summary>
+    /// 배치 시간 초과 때 무작위 배치에 쓰는 난수. 경기 시드와 따로 만든다(경기 시드에서 만들면 배치 결과로 시드를 좁혀 이후 토큰과 점령 보상을 짐작할 수 있다).
+    /// 배치 결과는 재현 기록에 배치 명령으로 남으므로 재현에는 이 난수가 필요 없다.
+    /// </summary>
+    private readonly IRandomSource _placementRandom;
+
+    /// <summary>시드와 경기 상태를 바꾼 일의 순서. 서버 오류로 무효 처리할 때 로그에 남긴다.</summary>
+    private readonly MatchRecord _record;
+
+    private volatile GameSessionState _state = GameSessionState.WaitingForPlayers;
+
+    /// <summary>시간을 재고 있는 턴 번호(배치 단계는 0)와 마감 시각. 재지 않으면 null.</summary>
+    private int? _timedTurn;
+    private DateTimeOffset _turnDeadline;
+    private ITimer? _turnTimer;
+    private ITimer? _enterTimer;
+
+    public GameSession(string id, GameSessionOptions options, TimeProvider time, ILogger logger, Action<GameSession> onEnded)
+    {
+        Id = id;
+        _options = options;
+        _time = time;
+        _logger = logger;
+        _onEnded = onEnded;
+        _seats = new[]
+        {
+            new Seat { Team = Team.Player1, Token = SessionToken.New() },
+            new Seat { Team = Team.Player2, Token = SessionToken.New() },
+        };
+
+        // 시드와 명령 순서만 있으면 경기를 그대로 재현할 수 있다. 시드는 클라이언트에 보내지 않는다(무작위 결과를 미리 알 수 있다).
+        long seed = GameRandom.NewSeed();
+        _game = options.CreateGame(seed);
+        _placementRandom = new SeededRandomSource(GameRandom.NewSeed());
+        _record = new MatchRecord(seed);
+        _enterTimer = time.CreateTimer(_ => Fire(OnEnterTimeoutAsync, "enter timeout"), null, options.EnterTimeout, Timeout.InfiniteTimeSpan);
+        _logger.LogInformation("Session {Session} created: seed={Seed}", Id, seed);
+    }
+
+    public string Id { get; }
+
+    public GameSessionState State => _state;
+
+    public string TokenOf(Team team) => _seats.Single(seat => seat.Team == team).Token.Value;
+
+    /// <summary>
+    /// 토큰의 좌석에 연결을 앉힌다. 두 좌석이 다 차면 경기를 시작한다. 경기 중 끊겼던 좌석이면(재접속 유예 안) 그 연결에 지금 상태를 보낸다.
+    /// 들어갈 수 없으면 거절 사유를 돌려준다.
+    /// </summary>
+    public EnterResult Enter(string? token, IGameClient client)
+    {
+        _lock.Wait();
+        try
+        {
+            if (_state == GameSessionState.Ended)
+                return EnterResult.Rejected("이미 끝난 경기입니다");
+
+            Seat? seat = _seats.FirstOrDefault(seat => seat.Token.Matches(token));
+            if (seat == null)
+                return EnterResult.Rejected("입장 권한이 없습니다");
+            if (seat.Client != null)
+                return EnterResult.Rejected("이미 입장한 좌석입니다");
+
+            seat.Client = client;
+            seat.LastRequestId = 0;
+            seat.LastResult = null;
+            _logger.LogInformation("Session {Session}: {Client} entered as {Team}", Id, client.Id, seat.Team);
+
+            if (_state == GameSessionState.WaitingForPlayers)
+            {
+                if (_seats.All(other => other.Client != null))
+                    StartMatch();
+            }
+            else
+            {
+                Reconnect(seat);
+            }
+
+            EndIfOver();
+            return EnterResult.Entered(new GameSeat(this, client, seat.Team));
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task HandleAsync(IGameClient from, CommandMessage command)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            // 이미 다른 연결이 그 좌석에 다시 앉았으면(재접속) 앞 연결의 명령은 버린다.
+            Seat? seat = SeatOf(from);
+            if (seat == null)
+                return;
+            if (_state == GameSessionState.WaitingForPlayers)
+            {
+                from.Send(new ErrorMessage { Message = "아직 상대가 입장하지 않았습니다" });
+                return;
+            }
+
+            if (command.RequestId < seat.LastRequestId)
+                return;
+            if (command.RequestId == seat.LastRequestId && seat.LastResult != null)
+            {
+                from.Send(seat.LastResult);
+                return;
+            }
+
+            seat.LastRequestId = command.RequestId;
+            string name = MessageTypes.NameOf(command.GetType());
+            CommandOutcome outcome = Guard($"running {seat.Team} {name}", () => Apply(seat.Team, command));
+
+            _logger.LogInformation("Session {Session} {Team} {Command}#{Request}: {Result}",
+                Id, seat.Team, name, command.RequestId, outcome.Success ? "ok" : outcome.Reason);
+
+            // 바뀐 상태를 먼저 보내, 보낸 쪽이 결과를 받았을 때는 이미 새 상태로 그려져 있게 한다.
+            // 상태를 보내지 못해(시점 만들기 실패) 경기가 무효 처리되었으면 결과도 서버 오류로 보낸다.
+            if (outcome.Events.Count > 0 && !BroadcastUpdate(outcome.Events))
+                outcome = CommandOutcome.Aborted(Array.Empty<GameEvent>());
+
+            seat.LastResult = new CommandResultMessage { RequestId = command.RequestId, Success = outcome.Success, Reason = outcome.Reason };
+            from.Send(seat.LastResult);
+            EndIfOver();
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    /// <summary>연결이 끊겼다. 경기 전이면 좌석만 비운다(다시 들어올 수 있다). 경기 중이면 재접속을 기다리거나(유예가 있을 때) 바로 끊김으로 끝낸다.</summary>
+    public async Task LeaveAsync(IGameClient from)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            Seat? seat = SeatOf(from);
+            if (seat == null || _state == GameSessionState.Ended)
+                return;
+
+            seat.Client = null;
+            if (_state == GameSessionState.WaitingForPlayers)
+            {
+                _logger.LogInformation("Session {Session}: {Client} left before the start", Id, from.Id);
+                return;
+            }
+
+            if (_options.ReconnectGrace > TimeSpan.Zero)
+            {
+                WaitForReconnect(seat);
+                return;
+            }
+
+            EndByDisconnect(seat);
+            EndIfOver();
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    private void StartMatch()
+    {
+        _state = GameSessionState.Running;
+        _enterTimer?.Dispose();
+        _enterTimer = null;
+        _logger.LogInformation("Session {Session} started", Id);
+        RestartTurnTimerIfNeeded();
+        SendViews("building match start", MatchStarted);
+    }
+
+    private MatchStartedMessage MatchStarted(Seat seat)
+    {
+        return new MatchStartedMessage { YourTeam = seat.Team, Snapshot = _game.GetSnapshot(seat.Team), TurnTimeLeftMs = TurnTimeLeftMs() };
+    }
+
+    private async Task OnEnterTimeoutAsync()
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            if (_state != GameSessionState.WaitingForPlayers)
+                return;
+
+            _logger.LogInformation("Session {Session}: not every seat entered within {Seconds}s, cancelled", Id, _options.EnterTimeout.TotalSeconds);
+            foreach (Seat seat in _seats)
+                seat.Client?.Send(new ErrorMessage { Message = CancelledNotice });
+            End("match cancelled");
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    private void WaitForReconnect(Seat seat)
+    {
+        int round = ++seat.ReconnectRound;
+        seat.ReconnectTimer?.Dispose();
+        seat.ReconnectTimer = _time.CreateTimer(_ => Fire(() => OnReconnectTimeoutAsync(seat, round), "reconnect timeout"),
+            null, _options.ReconnectGrace, Timeout.InfiniteTimeSpan);
+        _logger.LogInformation("Session {Session}: {Team} disconnected, waiting {Seconds}s to reconnect", Id, seat.Team, _options.ReconnectGrace.TotalSeconds);
+    }
+
+    /// <summary>끊겼던 좌석이 유예 안에 돌아왔다. 재접속 타이머를 멈추고 그 좌석에만 지금 상태를 보낸다.</summary>
+    private void Reconnect(Seat seat)
+    {
+        seat.ReconnectRound++;
+        seat.ReconnectTimer?.Dispose();
+        seat.ReconnectTimer = null;
+        SendViews("building the reconnect view", MatchStarted, only: seat);
+    }
+
+    private async Task OnReconnectTimeoutAsync(Seat seat, int round)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            if (seat.ReconnectRound != round || seat.Client != null || _state != GameSessionState.Running)
+                return;
+
+            seat.ReconnectTimer?.Dispose();
+            seat.ReconnectTimer = null;
+            EndByDisconnect(seat);
+            EndIfOver();
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    /// <summary>끊긴 좌석의 팀이 끊김으로 진다(배치 단계면 승자 없이 끝난다).</summary>
+    private void EndByDisconnect(Seat seat)
+    {
+        CommandOutcome outcome = Guard($"handling disconnect of {seat.Team}", () => Apply(seat.Team, null));
+        if (outcome.Events.Count > 0)
+        {
+            _logger.LogInformation("Session {Session}: {Team} disconnected, game ended", Id, seat.Team);
+            BroadcastUpdate(outcome.Events);
+        }
+    }
+
+    /// <summary>
+    /// 턴(배치 단계면 배치) 시간이 다 되었다. 그 턴이 아직 진행 중이면 현재 팀의 턴을 끝낸다.
+    /// 배치 단계면 아직 배치하지 않은 팀을 무작위로 배치한다(두 팀 모두 배치되면 전투가 시작된다).
+    /// </summary>
+    private async Task OnTurnTimeoutAsync(int turnNumber)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            if (_state != GameSessionState.Running || _game.State.IsGameOver || _game.State.TurnNumber != turnNumber)
+                return;
+
+            CommandOutcome outcome = Guard($"handling timeout of turn {turnNumber}",
+                () => _game.State.Phase == GamePhase.Setup ? PlaceRemainingTeams() : EndCurrentTurn(turnNumber));
+            if (outcome.Events.Count > 0)
+                BroadcastUpdate(outcome.Events);
+            EndIfOver();
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    private CommandOutcome EndCurrentTurn(int turnNumber)
+    {
+        Team team = _game.State.CurrentTeam;
+        _logger.LogInformation("Session {Session}: turn {Turn} ({Team}) timed out, ending turn", Id, turnNumber, team);
+        return ApplyOnBehalf(team, new EndTurnMessage { TurnNumber = turnNumber });
+    }
+
+    private CommandOutcome PlaceRemainingTeams()
+    {
+        var events = new List<GameEvent>();
+        foreach (Seat seat in _seats.Where(seat => !_game.State.GetPlayer(seat.Team).HasPlaced))
+        {
+            _logger.LogInformation("Session {Session}: setup timed out, placing {Team} at random", Id, seat.Team);
+            PlaceUnitsRequest placement = OnlineMatch.RandomPlacement(_game, seat.Team, _placementRandom);
+            events.AddRange(ApplyOnBehalf(seat.Team, new PlaceUnitsMessage
+            {
+                TurnNumber = _game.State.TurnNumber,
+                Placements = placement.Placements
+                    .Select(unit => new PlacementEntry { CharacterId = unit.CharacterId, Position = unit.Position })
+                    .ToList(),
+            }).Events);
+        }
+
+        return CommandOutcome.Ok(events);
+    }
+
+    /// <summary>서버가 시간 초과로 그 팀 대신 내는 명령. 규칙에 맞게 만들므로 거절되면 코어 이상으로 보고 예외를 던진다(Guard 가 무효 처리).</summary>
+    private CommandOutcome ApplyOnBehalf(Team team, CommandMessage command)
+    {
+        CommandOutcome outcome = Apply(team, command);
+        if (!outcome.Success)
+            throw new InvalidOperationException($"서버가 {team} 대신 낸 {MessageTypes.NameOf(command.GetType())} 명령이 거절됨: {outcome.Reason}");
+
+        return outcome;
+    }
+
+    /// <summary>
+    /// 경기를 바꾸는 일 하나를 실행한다: 명령(클라이언트가 보낸 것, 서버가 시간 초과로 대신 낸 것), 또는 command 가 null 이면 연결 끊김.
+    /// 재현할 때와 같은 경로(MatchRecord.Run)로 실행하고, 상태를 바꾼 일만 재현 기록에 넣는다(거절된 명령은 상태를 바꾸지 않는다).
+    /// 예외를 낸 일도 넣은 뒤 다시 던진다(그 오류를 재현할 수 있게. 무효 처리는 Guard 가 한다).
+    /// </summary>
+    private CommandOutcome Apply(Team team, CommandMessage? command)
+    {
+        if (_game.State.IsGameOver)
+            return CommandOutcome.Fail(CommandOutcome.GameOver);
+
+        CommandOutcome outcome;
+        try
+        {
+            outcome = MatchRecord.Run(_game, team, command);
+        }
+        catch
+        {
+            _record.Add(team, command);
+            throw;
+        }
+
+        if (outcome.Success)
+            _record.Add(team, command);
+        return outcome;
+    }
+
+    /// <summary>
+    /// 경기를 바꾸는 처리를 실행한다(잠금 안에서). 코어가 예외를 던지면 상태가 처리 도중에 멈췄을 수 있으므로
+    /// 경기를 무효 처리하고 그 종료 이벤트를 결과로 돌려준다(이미 끝난 경기면 빈 목록).
+    /// </summary>
+    private CommandOutcome Guard(string doing, Func<CommandOutcome> change)
+    {
+        try
+        {
+            return change();
+        }
+        catch (Exception exception)
+        {
+            return CommandOutcome.Aborted(Abort(exception, doing));
+        }
+    }
+
+    /// <summary>
+    /// 서버 오류로 경기를 무효 처리한다(이미 끝났으면 빈 목록). 오류와 함께 재현 기록을 로그에 남긴다:
+    /// replay 값을 MatchRecord.Replay(json, GameSessionOptions.CreateGame) 에 넣으면 같은 경기를 같은 순서로 다시 진행해 같은 오류를 낸다.
+    /// </summary>
+    private IReadOnlyList<GameEvent> Abort(Exception exception, string doing)
+    {
+        _logger.LogError(exception, "Session {Session}: core error while {Doing}; match aborted. seed={Seed} replay={Replay}",
+            Id, doing, _record.Seed, _record.ToJson());
+        return _game.Abort();
+    }
+
+    /// <summary>
+    /// 바뀐 상태를 양쪽에 각자의 시점으로 걸러 보낸다(잠금 안에서 호출). 턴이 바뀌었으면 턴 시간을 새로 잰다.
+    /// 시점을 만들지 못해 경기를 무효 처리했으면 false.
+    /// </summary>
+    private bool BroadcastUpdate(IReadOnlyList<GameEvent> events)
+    {
+        RestartTurnTimerIfNeeded();
+        return SendViews("building state updates", seat => new StateUpdateMessage
+        {
+            Events = _game.GetVisibleEvents(seat.Team, events).Select(ProtocolJson.Wrap).ToList(),
+            Snapshot = _game.GetSnapshot(seat.Team),
+            TurnTimeLeftMs = TurnTimeLeftMs(),
+        });
+    }
+
+    /// <summary>
+    /// 각 좌석의 시점으로 만든 메시지를 보낸다(잠금 안에서 호출. only 가 있으면 그 좌석에만). 다 만든 뒤에 보내므로 일부만 가는 일은 없다.
+    /// 끊긴 좌석의 메시지도 만든다(시점 만들기 오류를 좌석 상태와 상관없이 잡는다).
+    /// 만들다 예외가 나면(코어 상태 이상) 경기를 무효 처리하고 오류만 알린 뒤 false 를 돌려준다(종료 이벤트도 시점을 만들어야 보낼 수 있다).
+    /// </summary>
+    private bool SendViews(string doing, Func<Seat, ServerMessage> build, Seat? only = null)
+    {
+        List<(Seat Seat, ServerMessage Message)> messages;
+        try
+        {
+            messages = _seats.Where(seat => only == null || seat == only).Select(seat => (seat, build(seat))).ToList();
+        }
+        catch (Exception exception)
+        {
+            Abort(exception, doing);
+            foreach (Seat seat in _seats)
+                seat.Client?.Send(new ErrorMessage { Message = AbortedNotice });
+            return false;
+        }
+
+        foreach ((Seat seat, ServerMessage message) in messages)
+            seat.Client?.Send(message);
+        return true;
+    }
+
+    private void RestartTurnTimerIfNeeded()
+    {
+        GameState state = _game.State;
+        int? turn = state.IsGameOver ? null : state.TurnNumber;
+        if (turn == _timedTurn)
+            return;
+
+        _turnTimer?.Dispose();
+        _turnTimer = null;
+        _timedTurn = turn;
+        if (turn == null)
+            return;
+
+        TimeSpan limit = state.Phase == GamePhase.Setup ? _options.SetupTime : _options.TurnTime;
+        _turnDeadline = _time.GetUtcNow() + limit;
+        int turnNumber = turn.Value;
+        _turnTimer = _time.CreateTimer(_ => Fire(() => OnTurnTimeoutAsync(turnNumber), $"timeout of turn {turnNumber}"),
+            null, limit, Timeout.InfiniteTimeSpan);
+    }
+
+    private int? TurnTimeLeftMs()
+    {
+        if (_timedTurn == null)
+            return null;
+
+        return Math.Max(0, (int)(_turnDeadline - _time.GetUtcNow()).TotalMilliseconds);
+    }
+
+    /// <summary>경기가 끝났으면 세션을 끝낸다(잠금 안에서).</summary>
+    private void EndIfOver()
+    {
+        if (_state != GameSessionState.Ended && _game.State.IsGameOver)
+            End("game over");
+    }
+
+    /// <summary>세션을 끝낸다(잠금 안에서): 타이머를 멈추고, 앉아 있는 연결을 닫고, GameHost 목록에서 빠진다.</summary>
+    private void End(string reason)
+    {
+        _state = GameSessionState.Ended;
+        _turnTimer?.Dispose();
+        _turnTimer = null;
+        _timedTurn = null;
+        _enterTimer?.Dispose();
+        _enterTimer = null;
+        foreach (Seat seat in _seats)
+        {
+            seat.ReconnectTimer?.Dispose();
+            seat.ReconnectTimer = null;
+            seat.Client?.Close(reason);
+        }
+
+        _onEnded(this);
+    }
+
+    /// <summary>타이머 콜백에서 비동기 처리를 시작한다. 그 처리의 예상 밖 예외(코어 예외는 Guard 가 받는다)는 로그에 남긴다.</summary>
+    private void Fire(Func<Task> work, string doing)
+    {
+        _ = FireAsync(work, doing);
+    }
+
+    private async Task FireAsync(Func<Task> work, string doing)
+    {
+        try
+        {
+            await work();
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError(exception, "Session {Session}: unexpected error while handling {Doing}", Id, doing);
+        }
+    }
+
+    private Seat? SeatOf(IGameClient client) => _seats.FirstOrDefault(seat => seat.Client == client);
+}

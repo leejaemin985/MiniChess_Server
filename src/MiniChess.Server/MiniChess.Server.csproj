@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\Core\src\MiniChess.Core\MiniChess.Core.csproj" />
     <ProjectReference Include="..\..\Core\src\MiniChess.Protocol\MiniChess.Protocol.csproj" />
+    <ProjectReference Include="..\MiniChess.Server.Game\MiniChess.Server.Game.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

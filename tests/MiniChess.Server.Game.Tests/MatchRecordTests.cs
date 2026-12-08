@@ -2,9 +2,8 @@ using MiniChess.Core.Common;
 using MiniChess.Core.Controller;
 using MiniChess.Core.Events;
 using MiniChess.Protocol;
-using MiniChess.Server.Matches;
 
-namespace MiniChess.Server.Tests;
+namespace MiniChess.Server.Game.Tests;
 
 /// <summary>재현 기록(MatchRecord)을 다시 진행하면 기록한 경기와 같은 경기가 되는지 본다.</summary>
 public class MatchRecordTests

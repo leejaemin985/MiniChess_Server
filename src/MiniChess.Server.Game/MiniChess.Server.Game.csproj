@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    인게임 계층: 경기 세션과 세션 목록. ASP.NET 과 로비를 모른다(연결은 IGameClient 로만 다룬다).
+    호스트(MiniChess.Server)와 테스트가 이 라이브러리를 참조하고, 이 라이브러리는 Core 만 참조한다.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="MiniChess.Server.Game.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Core\src\MiniChess.Core\MiniChess.Core.csproj" />
+    <ProjectReference Include="..\..\Core\src\MiniChess.Protocol\MiniChess.Protocol.csproj" />
+  </ItemGroup>
+
+</Project>
