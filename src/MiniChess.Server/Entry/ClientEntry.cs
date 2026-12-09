@@ -3,7 +3,6 @@ using System.Net.WebSockets;
 using MiniChess.Protocol;
 using MiniChess.Server.Connections;
 using MiniChess.Server.Game;
-using MiniChess.Server.Matches;
 
 namespace MiniChess.Server.Entry;
 
@@ -15,12 +14,12 @@ namespace MiniChess.Server.Entry;
 public sealed class ClientEntry
 {
     private readonly ConnectionRegistry _connections;
-    private readonly Lobby _lobby;
+    private readonly LobbyEntry _lobby;
     private readonly GameEntry _games;
     private readonly ServerOptions _options;
     private readonly ILogger<PlayerConnection> _connectionLogger;
 
-    public ClientEntry(ConnectionRegistry connections, Lobby lobby, GameEntry games, ServerOptions options, ILogger<PlayerConnection> connectionLogger)
+    public ClientEntry(ConnectionRegistry connections, LobbyEntry lobby, GameEntry games, ServerOptions options, ILogger<PlayerConnection> connectionLogger)
     {
         _connections = connections;
         _lobby = lobby;

@@ -3,7 +3,7 @@ using MiniChess.Protocol;
 using MiniChess.Protocol.Connection;
 using MiniChess.Server.Game;
 
-namespace MiniChess.Server.Matches;
+namespace MiniChess.Server.Lobby;
 
 /// <summary>
 /// 대기방 규칙. 참가 방식(MatchMode)대로 방(RoomRegistry)에 넣고, 방이 바뀔 때마다 방에 있는 사람에게 방 상태(RoomStateMessage)를 보낸다.

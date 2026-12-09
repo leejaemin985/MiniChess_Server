@@ -14,7 +14,7 @@
 | 계층 | 하는 일 | 위치 |
 |---|---|---|
 | 진입 | 접속을 받아 첫 메시지를 검사(버전, 설정 지문)하고 로비나 인게임으로 넘긴다 | `src/MiniChess.Server/Entry/`, `Program.cs` |
-| 로비 | 대기방(빠른 입장, 방 만들기, 방 Id 로 입장, 경기 뒤 복귀)과 준비. 두 사람이 준비하면 인게임 세션을 만들어 배정한다 | `src/MiniChess.Server/Matches/` |
+| 로비 | 대기방(빠른 입장, 방 만들기, 방 Id 로 입장, 경기 뒤 복귀)과 준비. 두 사람이 준비하면 인게임 세션을 만들어 배정한다 | `src/MiniChess.Server/Lobby/` |
 | 인게임 | 경기 세션. 좌석 토큰으로 들어온 연결만 받아 경기를 진행한다. 로비와 ASP.NET 을 모른다 | `src/MiniChess.Server.Game/`(별도 라이브러리) |
 
 | 경로 | 내용 |
@@ -29,12 +29,12 @@
 | `src/MiniChess.Server/Entry/EntryCheck.cs` | 첫 메시지 받기와 검사(종류, 프로토콜 버전, 설정 지문). 맞지 않으면 이유를 보내고 닫는다 |
 | `src/MiniChess.Server/Entry/GameEntry.cs` | 인게임 연결 하나의 수명(첫 메시지 검사 뒤): 토큰으로 입장 → 메시지 루프 → 퇴장 |
 | `src/MiniChess.Server/Entry/SeatMessages.cs` | 좌석에 들어간 인게임 연결의 메시지 처리(Ping, 명령과 재동기화 요청을 좌석으로) |
-| `src/MiniChess.Server/Matches/Lobby.cs` | 로비 연결 하나의 수명(첫 메시지 검사 뒤): 방에 들어감(복귀 포함) → 준비와 Ping → 퇴장 |
-| `src/MiniChess.Server/Matches/Matchmaker.cs` | 대기방 규칙. 방을 찾거나 만들고, 방 상태를 알리고, 두 사람이 준비하면 세션을 만들어 `GameAssigned` 를 보내고 로비 연결을 닫는다. 경기가 끝나면(`GameHost.SessionEnded`) 복귀를 기다리고 시간이 지나면 자리를 비운다. 방 목록(`ListRooms`)을 만든다. 서버를 끌 때 방에 있던 연결을 닫는다 |
-| `src/MiniChess.Server/Matches/RoomRegistry.cs` | 서버의 대기방 목록. 방 Id, 방에 있는 연결, 배정한 세션으로 찾고, 들어갈 수 있는 방을 오래된 것부터 찾는다. 서버 자리 대기열. 방 Id 발급 |
-| `src/MiniChess.Server/Matches/PlayerIds.cs` | PlayerId 계산: 클라이언트의 플레이어 키를 서버 비밀값(켤 때마다 새로 만듦)으로 HMAC. 저장하는 것은 없다 |
-| `src/MiniChess.Server/Matches/Room.cs` | 대기방 하나(방 Id, 자리, 배정한 세션)와 자리(`RoomSeat`: 플레이어, 방 토큰, 준비, 지금 연결) |
-| `src/MiniChess.Server/Matches/LobbyOptions.cs` | 대기방 운영 설정(경기 뒤 복귀 시간, 방 목록 상한) |
+| `src/MiniChess.Server/Entry/LobbyEntry.cs` | 로비 연결 하나의 수명(첫 메시지 검사 뒤): 방에 들어감(복귀 포함) → 준비와 Ping → 퇴장 |
+| `src/MiniChess.Server/Lobby/Matchmaker.cs` | 대기방 규칙. 방을 찾거나 만들고, 방 상태를 알리고, 두 사람이 준비하면 세션을 만들어 `GameAssigned` 를 보내고 로비 연결을 닫는다. 경기가 끝나면(`GameHost.SessionEnded`) 복귀를 기다리고 시간이 지나면 자리를 비운다. 방 목록(`ListRooms`)을 만든다. 서버를 끌 때 방에 있던 연결을 닫는다 |
+| `src/MiniChess.Server/Lobby/RoomRegistry.cs` | 서버의 대기방 목록. 방 Id, 방에 있는 연결, 배정한 세션으로 찾고, 들어갈 수 있는 방을 오래된 것부터 찾는다. 서버 자리 대기열. 방 Id 발급 |
+| `src/MiniChess.Server/Lobby/PlayerIds.cs` | PlayerId 계산: 클라이언트의 플레이어 키를 서버 비밀값(켤 때마다 새로 만듦)으로 HMAC. 저장하는 것은 없다 |
+| `src/MiniChess.Server/Lobby/Room.cs` | 대기방 하나(방 Id, 자리, 배정한 세션)와 자리(`RoomSeat`: 플레이어, 방 토큰, 준비, 지금 연결) |
+| `src/MiniChess.Server/Lobby/LobbyOptions.cs` | 대기방 운영 설정(경기 뒤 복귀 시간, 방 목록 상한) |
 | `src/MiniChess.Server.Game/GameHost.cs` | 도는 세션 목록. 세션을 만들어 좌석 토큰을 내주고(`TryCreate`, 세션 수 제한), 토큰으로 들어오는 연결을 좌석에 앉힌다(`Enter`). 세션이 끝나면 알린다(`SessionEnded`). 서버를 끌 때 남은 세션을 끝낸다(`Shutdown`) |
 | `src/MiniChess.Server.Game/GameHostOptions.cs` | 세션 목록 운영 설정(동시 세션 수) |
 | `src/MiniChess.Server.Game/GameSession.cs` | 경기 하나. 입장, 명령, 시간 초과, 끊김과 재접속, 서버 종료를 잠금으로 하나씩 처리하고 팀마다 시점을 걸러 보낸다 |
@@ -69,7 +69,7 @@
 클라이언트 한 명의 흐름: (방 목록 `/rooms` 를 보고 방을 고를 수 있다) → 로비 연결(`/ws`)로 대기방에 들어감(`RoomState` 를 받음) → 두 사람이 모두 `Ready` 하면 `GameAssigned`(세션 Id, 내 좌석 토큰)를 받고 로비 연결이 닫힘 → 인게임 연결(`/game`)로 `EnterGame` → 두 사람이 다 들어오면 `MatchStarted` 부터 경기 → 끝나면 새 로비 연결로 방 토큰을 내고(`ReturnToRoom`) 같은 방으로 돌아옴.
 
 ### 연결 하나의 입구 (`ClientEntry`)
-WebSocket 접속 → 연결(`PlayerConnection`)로 감쌈 → 연결 목록에 넣음(`ConnectionRegistry`) → 첫 메시지 검사(`EntryCheck`: 로비는 `JoinMatch`, 인게임은 `EnterGame`, 둘 다 프로토콜 버전과 설정 지문) → 로비(`Lobby`)나 인게임(`GameEntry`)으로 넘김 → 끝나면 보내기 큐에 남은 메시지를 보내고 닫은 뒤 목록에서 뺌.
+WebSocket 접속 → 연결(`PlayerConnection`)로 감쌈 → 연결 목록에 넣음(`ConnectionRegistry`) → 첫 메시지 검사(`EntryCheck`: 로비는 `JoinMatch`, 인게임은 `EnterGame`, 둘 다 프로토콜 버전과 설정 지문) → 로비(`LobbyEntry`)나 인게임(`GameEntry`)으로 넘김 → 끝나면 보내기 큐에 남은 메시지를 보내고 닫은 뒤 목록에서 뺌.
 - **연결 수 제한**: 전체 연결 수가 `MaxConnections` 에 찼으면 `ServerFull`, 같은 주소(IP)의 연결 수가 `MaxConnectionsPerAddress` 에 찼으면 `TooManyConnections` 를 보내고 닫는다. 같은 공유기 뒤의 여러 명도 같은 주소로 보인다. 주소를 모르는 연결은 전체 수만 센다.
 - **첫 메시지 제한 시간**: 접속한 뒤 `HandshakeTimeout` 안에 첫 메시지가 오지 않으면 끊는다. 받기를 멈추면 WebSocket 이 바로 끊기므로 닫기 인사 없이 끊긴다(첫 메시지 뒤의 무응답 제한 `ConnectionTimeout` 도 같다).
 - **리버스 프록시 뒤에 배포할 때**: 서버는 믿는 프록시가 보낸 `X-Forwarded-For` 의 주소를 클라이언트 주소로 본다(`UseForwardedHeaders`). 주소별 연결 제한과 `/status` 가 이 주소를 쓴다.
@@ -77,7 +77,7 @@ WebSocket 접속 → 연결(`PlayerConnection`)로 감쌈 → 연결 목록에 �
   - **프록시는 반드시 `X-Forwarded-For` 를 보내야 한다.** 보내지 않으면 모든 연결이 프록시 주소로 보여, 같은 PC 의 프록시면 `/status` 가 밖에 열리고 주소별 제한(`MaxConnectionsPerAddress`)이 모든 사용자에게 합쳐 걸린다. nginx 는 기본으로 보내지 않으므로 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 를 넣는다(WebSocket 이면 `Upgrade`, `Connection` 헤더도 넘긴다).
   - 프록시를 한 단계만 믿는다(CDN 뒤의 nginx 처럼 두 단계면 `ForwardedHeadersOptions.ForwardLimit` 을 늘려야 한다).
 
-### 로비 연결 하나 (`/ws`, `Lobby.RunAsync`)
+### 로비 연결 하나 (`/ws`, `LobbyEntry.RunAsync`)
 대기방에 들어감(`Matchmaker.Join`, 복귀 포함) → 방에서 `Ready` 는 `Matchmaker.SetReady` 로, `Ping` 은 `Pong`(경기 명령은 `NotReady` 로 답함) → 경기가 배정되면 서버가 닫음 → 끊기면 `Matchmaker.Leave`(그 자리를 비움).
 
 ### 대기방 (`Matchmaker`, `RoomRegistry`)
@@ -117,7 +117,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 ### 실패와 오류
 정의는 Protocol 에 두 도메인으로 있고(`Core/README.md`), 서버는 코드만 보낸다. 화면 문구는 클라이언트가 코드로 정하고, 자세한 이유는 서버 로그에만 남긴다.
-- **요청 실패**(`RequestFailures`): 명령(요청 번호가 있는 메시지)에 대한 답은 언제나 `CommandResult` 이고 `Reason` 이 이 코드다. 대기방(`Lobby`)이나 상대 입장 전(`GameSession`)의 명령은 `NotReady`, 끝난 경기(무효 처리 포함)의 명령은 `GameOver`.
+- **요청 실패**(`RequestFailures`): 명령(요청 번호가 있는 메시지)에 대한 답은 언제나 `CommandResult` 이고 `Reason` 이 이 코드다. 대기방(`LobbyEntry`)이나 상대 입장 전(`GameSession`)의 명령은 `NotReady`, 끝난 경기(무효 처리 포함)의 명령은 `GameOver`.
 - **연결 오류**(`ConnectionErrors`): 요청과 상관없는 알림은 `ErrorMessage.Code` 로 보낸다. 거절(`PlayerConnection.Reject`, 보내고 닫기)은 연결을 닫는 코드만 받는다.
 
 | 연결 오류 | 보내는 곳 | 그 뒤 연결 |
@@ -132,7 +132,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `EntryDenied` | `GameHost.Enter`, `GameSession.Enter`(없는 세션, 끝난 경기, 맞지 않는 토큰) | 닫음 |
 | `MatchCancelled` | `GameSession`(`EnterTimeout` 안에 다 들어오지 않음) | 닫음 |
 | `MatchAborted` | `GameSession`(코어 예외로 무효 처리. 종료 이벤트 뒤에 보낸다) | 닫음 |
-| `InvalidMessage` | `Lobby`, `SeatMessages`(해석할 수 없거나 지금 받을 수 없는 메시지) | 그대로 |
+| `InvalidMessage` | `LobbyEntry`, `SeatMessages`(해석할 수 없거나 지금 받을 수 없는 메시지) | 그대로 |
 
 새 거절 사유는 맞는 코드를 골라 보낸다. 맞는 코드가 없으면 Core 에 추가하고(프로토콜 버전을 올린다) Unity 의 클라이언트에 문구를 넣는다.
 

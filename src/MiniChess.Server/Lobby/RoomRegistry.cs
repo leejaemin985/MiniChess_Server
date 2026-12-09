@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using MiniChess.Protocol;
 using MiniChess.Server.Game;
 
-namespace MiniChess.Server.Matches;
+namespace MiniChess.Server.Lobby;
 
 /// <summary>
 /// 서버의 대기방 목록. 방 Id, 방에 있는 연결, 배정한 세션 Id 로 방을 찾고, 들어갈 수 있는 방을 오래된 것부터 찾는다. 서버 자리 대기열도 둔다.

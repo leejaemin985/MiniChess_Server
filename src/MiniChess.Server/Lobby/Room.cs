@@ -1,6 +1,6 @@
 using MiniChess.Server.Game;
 
-namespace MiniChess.Server.Matches;
+namespace MiniChess.Server.Lobby;
 
 /// <summary>
 /// 대기방 하나. 두 자리(Capacity)이고, 들어온 차례대로 자리가 이어진다(첫 자리가 경기의 Player1).

@@ -4,7 +4,7 @@ using MiniChess.Core.Common;
 using MiniChess.Protocol;
 using MiniChess.Protocol.Connection;
 using MiniChess.Server.Game;
-using MiniChess.Server.Matches;
+using MiniChess.Server.Lobby;
 using MiniChess.Server.Tests.Support;
 
 namespace MiniChess.Server.Tests;

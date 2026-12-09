@@ -1,4 +1,4 @@
-namespace MiniChess.Server.Matches;
+namespace MiniChess.Server.Lobby;
 
 /// <summary>대기방 운영 설정. appsettings.json 의 "MiniChess:Lobby" 절에서 바꾼다.</summary>
 public sealed class LobbyOptions

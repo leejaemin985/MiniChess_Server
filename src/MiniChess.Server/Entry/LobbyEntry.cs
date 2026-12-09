@@ -3,20 +3,21 @@ using MiniChess.Protocol.Connection;
 using MiniChess.Protocol.Requests;
 using MiniChess.Server.Connections;
 using MiniChess.Server.Game;
+using MiniChess.Server.Lobby;
 
-namespace MiniChess.Server.Matches;
+namespace MiniChess.Server.Entry;
 
 /// <summary>
 /// 로비 연결(/ws) 하나의 수명(첫 메시지 JoinMatch 검사를 마친 뒤): 대기방에 들어감(Matchmaker.Join, 방 복귀 포함) → 방에서 준비와 Ping 을 받음
 /// → 두 사람이 모두 준비하면 Matchmaker 가 GameAssignedMessage 를 보내고 연결을 닫는다. 경기는 클라이언트가 인게임 연결(/game)로 따로 들어가서 하고,
 /// 끝나면 새 로비 연결로 방에 돌아온다. 연결 처리 중 어떤 예외가 나도 방에서 나가는 처리는 반드시 한다.
 /// </summary>
-public sealed class Lobby
+public sealed class LobbyEntry
 {
     private readonly Matchmaker _matchmaker;
-    private readonly ILogger<Lobby> _logger;
+    private readonly ILogger<LobbyEntry> _logger;
 
-    public Lobby(Matchmaker matchmaker, ILogger<Lobby> logger)
+    public LobbyEntry(Matchmaker matchmaker, ILogger<LobbyEntry> logger)
     {
         _matchmaker = matchmaker;
         _logger = logger;

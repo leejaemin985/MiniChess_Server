@@ -5,7 +5,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using MiniChess.Server.Game;
-using MiniChess.Server.Matches;
+using MiniChess.Server.Lobby;
 
 namespace MiniChess.Server.Tests.Support;
 

@@ -7,7 +7,7 @@ using MiniChess.Protocol;
 using MiniChess.Server;
 using MiniChess.Server.Entry;
 using MiniChess.Server.Game;
-using MiniChess.Server.Matches;
+using MiniChess.Server.Lobby;
 using Serilog;
 using Serilog.Extensions.Logging;
 
@@ -41,7 +41,7 @@ builder.Services.AddOptions<ForwardedHeadersOptions>().Configure<ServerOptions>(
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<GameHost>();
 builder.Services.AddSingleton<Matchmaker>();
-builder.Services.AddSingleton<Lobby>();
+builder.Services.AddSingleton<LobbyEntry>();
 builder.Services.AddSingleton<GameEntry>();
 builder.Services.AddSingleton<ConnectionRegistry>();
 builder.Services.AddSingleton<ClientEntry>();

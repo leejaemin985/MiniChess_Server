@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using MiniChess.Protocol;
 
-namespace MiniChess.Server.Matches;
+namespace MiniChess.Server.Lobby;
 
 /// <summary>
 /// PlayerId 계산. 클라이언트의 비밀 키(JoinMatchMessage.PlayerKey)를 서버 비밀값으로 HMAC 해 ID 를 만든다.
