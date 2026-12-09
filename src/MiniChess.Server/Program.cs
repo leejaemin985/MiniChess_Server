@@ -77,6 +77,7 @@ app.MapGet("/status", (HttpContext context) => IsLocal(context.Connection.Remote
     : Results.NotFound());
 
 // 방 목록(HTTP GET, Protocol 의 ProtocolInfo.RoomsPath): 방마다 Id, 인원, 상태(Matchmaker.ListRooms). 로그인 없이 누구나 본다.
+// 목록은 계속 바뀌므로 캐시하지 않게 한다(no-store).
 // 요청 수 제한은 아직 두지 않는다. 필요해지면 ASP.NET 의 엔드포인트별 제한(RequireRateLimiting)을 여기와 접속 지점에 붙인다.
 app.MapGet("/" + ProtocolInfo.RoomsPath, (HttpContext context, Matchmaker rooms) =>
     {
