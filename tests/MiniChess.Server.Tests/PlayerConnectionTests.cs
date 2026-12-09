@@ -10,7 +10,10 @@ using MiniChess.Server.Game;
 
 namespace MiniChess.Server.Tests;
 
-/// <summary>연결 하나의 보내기 큐: 닫기 전에 넣은 메시지는 모두 나가고, 닫은 뒤의 Send 는 연결을 끊지 않는다.</summary>
+/// <summary>
+/// 연결 하나: 보내기 큐(닫기 전에 넣은 메시지는 모두 나가고, 닫은 뒤의 Send 는 연결을 끊지 않는다), 거절에 쓰는 오류 코드,
+/// Debug 로그의 비밀 값 가림. 지연을 줄 수 있는 가짜 소켓으로 본다.
+/// </summary>
 public class PlayerConnectionTests
 {
     // 거절(보내고 닫기)에는 연결을 닫는 오류만 쓴다. 연결을 그대로 두는 오류(InvalidMessage)로 닫으면 정의와 동작이 어긋난다.

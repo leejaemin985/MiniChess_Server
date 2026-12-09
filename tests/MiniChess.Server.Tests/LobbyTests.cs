@@ -12,7 +12,7 @@ namespace MiniChess.Server.Tests;
 
 /// <summary>
 /// 로비 연결(/ws): 참가 검사(버전, 설정 지문), 연결 확인, 대기방(빠른 입장, 방 Id 로 입장), 준비와 경기 배정.
-/// 대기방 규칙의 세부(준비 풀림, 방 복귀와 복귀 시간, 퇴장, 서버 종료)는 MatchmakerTests 가 소켓 없이 본다.
+/// 대기방 규칙의 세부(준비 풀림, 방 복귀와 복귀 시간, 서버 자리 대기열, 퇴장, 방 목록, 서버 종료)는 MatchmakerTests 가 소켓 없이 본다.
 /// </summary>
 public class LobbyTests : IClassFixture<ServerFactory>
 {

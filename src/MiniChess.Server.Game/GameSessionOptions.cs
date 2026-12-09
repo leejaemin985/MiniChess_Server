@@ -5,7 +5,7 @@ namespace MiniChess.Server.Game;
 
 /// <summary>
 /// 인게임 세션 설정. 운영 값(EnterTimeout, ReconnectGrace)은 서버의 appsettings.json "MiniChess:GameSession" 절에서 바꾼다.
-/// 턴과 배치 제한 시간의 기본값은 확정 규칙(Protocol)을 따르며, 테스트에서만 바꾼다.
+/// 턴과 배치 제한 시간은 클라이언트와 같아야 하므로 Protocol 의 값(OnlineMatch)을 따르며, 테스트에서만 바꾼다.
 /// </summary>
 public sealed class GameSessionOptions
 {

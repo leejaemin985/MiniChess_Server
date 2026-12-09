@@ -6,7 +6,8 @@ namespace MiniChess.Server.Lobby;
 /// 대기방 하나. 두 자리(Capacity)이고, 들어온 차례대로 자리가 이어진다(첫 자리가 경기의 Player1).
 /// 두 사람이 모두 방에 있고 준비하면 Matchmaker 가 경기를 배정한다. 경기 동안(SessionId) 연결은 닫히고 자리만 남는다.
 /// 경기가 끝나면 자리 주인이 방 토큰으로 돌아온다. 자리가 모두 빠지면 방이 사라진다.
-/// 방은 모두 열려 있다(빠른 입장과 방 Id 로 누구든 들어온다). RoomRegistry 를 거쳐 Matchmaker 의 잠금 안에서만 바꾼다.
+/// 방은 모두 열려 있다(빠른 입장과 방 Id 로 누구든 들어온다). Matchmaker 의 잠금 안에서만 바꾼다.
+/// 자리, 자리의 연결, 배정한 세션은 RoomRegistry 를 거쳐 바꾼다(찾기 목록을 같이 고친다). 준비, 복귀 시각, 복귀 타이머는 Matchmaker 가 직접 바꾼다.
 /// </summary>
 public sealed class Room
 {

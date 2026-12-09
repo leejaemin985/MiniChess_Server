@@ -79,7 +79,7 @@ public sealed class ConnectionRegistry
     }
 
     /// <summary>
-    /// 서버를 끌 때 부른다(경기와 대기자는 그 전에 GameHost, Matchmaker 가 알리고 닫는다). 더는 연결을 받지 않고,
+    /// 서버를 끌 때 부른다(대기방과 경기의 연결은 그 전에 Matchmaker, GameHost 가 알리고 닫는다). 더는 연결을 받지 않고,
     /// 남은 연결에 서버 점검을 알리고 닫는다. 이미 닫는 중인 연결은 이 알림을 버린다.
     /// </summary>
     public void Shutdown()

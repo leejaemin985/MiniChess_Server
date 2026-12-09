@@ -196,7 +196,7 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         Assert.Equal("Disconnect", ended.GetProperty("Reason").GetString());
     }
 
-    // 배치 단계(전투 전)에 끊겨 돌아오지 않으면 승자 없이 끝난다. 이미 끊긴 대기자와 짝지어져 싸우지 않고 이기는 것을 막는다.
+    // 배치 단계(전투 전)에 끊겨 돌아오지 않으면 승자 없이 끝난다(싸우지 않고 이기는 것을 막는다).
     [Fact]
     public async Task DisconnectDuringSetup_EndsWithoutAWinner()
     {

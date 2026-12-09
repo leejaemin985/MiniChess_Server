@@ -191,7 +191,7 @@ public sealed class PlayerConnection : IGameClient
         _socket.Abort();
     }
 
-    /// <summary>로그에 남길 메시지 본문: 좌석 토큰(GameAssigned, EnterGame)과 플레이어 키(JoinMatch) 값을 가리고 길면 자른다.</summary>
+    /// <summary>로그에 남길 메시지 본문: 비밀 값(SecretValue: 좌석 토큰, 방 토큰, 플레이어 키)을 가리고 길면 자른다.</summary>
     private static string ForLog(string json)
     {
         string text = SecretValue.Replace(json, "\"$1\":\"(hidden)\"");

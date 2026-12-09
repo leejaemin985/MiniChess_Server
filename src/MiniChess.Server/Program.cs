@@ -71,7 +71,7 @@ app.Lifetime.ApplicationStopping.Register(() =>
 app.MapGet("/", () => "MiniChess server");
 
 // 운영 확인: 지금 연결 수, 대기방 수(경기 중인 방 포함), 도는 경기 수. 서버가 도는 PC 에서 접속할 때만 답한다.
-// 프록시를 거쳐 온 요청은 X-Forwarded-For 의 클라이언트 주소로 보므로 답하지 않는다(프록시가 그 헤더를 보내야 한다. README 3장).
+// 프록시를 거쳐 온 요청은 X-Forwarded-For 의 클라이언트 주소로 보므로 답하지 않는다(프록시가 그 헤더를 보내야 한다. README "리버스 프록시 뒤에 배포할 때").
 app.MapGet("/status", (HttpContext context) => IsLocal(context.Connection.RemoteIpAddress)
     ? Results.Json(new { connections = connections.Count, rooms = matchmaker.RoomCount, sessions = games.Count })
     : Results.NotFound());
