@@ -9,7 +9,7 @@ using MiniChess.Server.Matches;
 
 namespace MiniChess.Server.Tests.Support;
 
-/// <summary>테스트용 서버. 경고 이상만 로그에 남겨 테스트 출력이 서버 로그로 덮이지 않게 한다.</summary>
+/// <summary>테스트용 서버. 경고 이상만 콘솔 로그에 남겨 테스트 출력이 서버 로그로 덮이지 않게 하고, 파일 로그는 쓰지 않는다.</summary>
 public sealed class ServerFactory : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -17,6 +17,7 @@ public sealed class ServerFactory : WebApplicationFactory<Program>
         builder.ConfigureAppConfiguration(configuration => configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Logging:LogLevel:Default"] = "Warning",
+            ["MiniChess:Log:Folder"] = "",
         }));
     }
 

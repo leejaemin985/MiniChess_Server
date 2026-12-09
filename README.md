@@ -19,9 +19,10 @@
 
 | 경로 | 내용 |
 |---|---|
-| `src/MiniChess.Server/Program.cs` | 진입점. 운영 설정을 읽고, `/ws`(로비 연결)와 `/game`(인게임 연결, Protocol 의 `ProtocolInfo.GamePath`)의 WebSocket 요청을 `ClientEntry` 로 넘긴다. 방 목록 `/rooms`(HTTP, `ProtocolInfo.RoomsPath`, 이 경로만 CORS), 서버를 끌 때의 처리와 운영 확인 주소 `/status`(3장)를 건다 |
+| `src/MiniChess.Server/Program.cs` | 진입점. 운영 설정을 읽고, `/ws`(로비 연결)와 `/game`(인게임 연결, Protocol 의 `ProtocolInfo.GamePath`)의 WebSocket 요청을 `ClientEntry` 로 넘긴다. 방 목록 `/rooms`(HTTP, `ProtocolInfo.RoomsPath`, 이 경로만 CORS), 서버를 끌 때의 처리와 운영 확인 주소 `/status`(3장)를 건다. 프록시가 보낸 클라이언트 주소 읽기(`X-Forwarded-For`)와 콘솔, 파일 로그를 설정한다 |
 | `src/MiniChess.Server/appsettings.json` | 서버 운영 설정(`MiniChess` 절). 항목은 3장 "운영 설정" |
-| `src/MiniChess.Server/ServerOptions.cs` | 연결 설정(무응답 제한, 보내기 제한, 첫 메시지 제한, 연결 수 상한)과 설정 지문 |
+| `src/MiniChess.Server/ServerOptions.cs` | 연결 설정(무응답 제한, 보내기 제한, 첫 메시지 제한, 연결 수 상한, 믿을 프록시)과 설정 지문 |
+| `src/MiniChess.Server/LogOptions.cs` | 파일 로그 설정(폴더, 남길 파일 수) |
 | `src/MiniChess.Server/Connections/PlayerConnection.cs` | 연결 하나. 텍스트 메시지 받기(무응답 시간 초과), 보내기 큐(잠금을 쥔 채 네트워크를 기다리지 않게). 대기방과 세션에는 `IGameClient` 로 넘어간다 |
 | `src/MiniChess.Server/Entry/ClientEntry.cs` | 연결 하나의 입구: 연결로 감싸 연결 목록에 넣고(연결 수 제한) → 첫 메시지 검사 → 로비나 인게임으로 넘김 → 남은 메시지를 보내고 닫음 |
 | `src/MiniChess.Server/Entry/ConnectionRegistry.cs` | 지금 열린 연결 목록. 전체와 주소(IP)별 연결 수 제한, 서버를 끌 때 남은 연결 정리 |
@@ -45,7 +46,7 @@
 | `src/MiniChess.Server.Game/MatchRecord.cs` | 재현 기록(시드 + 상태를 바꾼 일의 순서)과 다시 진행(`Replay`) |
 | `src/MiniChess.Server.Game/IGameClient.cs` | 세션이 아는 연결의 모양(보내기, 닫기) |
 | `tests/MiniChess.Server.Game.Tests/` | 인게임 단위 테스트. 가짜 연결(`FakeClient`)과 가짜 시계(`FakeTimeProvider`)로 소켓과 실제 대기 없이 돈다. `GameSessionTests`(세션 하나. 가짜 연결은 받은 상태 갱신의 차이를 클라이언트처럼 적용해 해시로 확인한다), `GameHostTests`(세션 수 제한, 서버 종료, 여러 세션 동시 진행) |
-| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `ClientEntryTests`(연결 수 제한, 첫 메시지 제한 시간, `/status`, `/rooms` 와 CORS), `LobbyTests`(참가 검사, 닉네임, 대기방 입장과 준비, 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(대기방 → 인게임 연결로 경기 흐름, 상태 갱신의 차이와 재동기화, 재접속, 경기 뒤 방 복귀와 다음 경기, 서버 종료. `TestClient` 는 차이로 온 상태 갱신에 맞춘 스냅샷을 채워 둔다). 소켓 없는 단위 테스트: `ConnectionRegistryTests`(연결 수 제한 규칙), `MatchmakerTests`(대기방 규칙, 준비 풀림, 복귀와 복귀 시간(가짜 시계), 방 목록 순서와 상한, 닉네임 검사, PlayerId), `PlayerConnectionTests`(보내기 큐, 로그의 토큰과 키 가림). 통합 테스트에서 두 사람을 한 방에 넣을 때는 한쪽이 방을 만들고 다른 쪽이 그 Id 로 들어온다(`MatchSteps.EnterOneRoomAsync`. 앞 테스트가 남긴 방과 섞이지 않게). 테스트 서버는 보낸 쪽 주소가 없으므로, 주소가 필요한 테스트는 `ServerFactory.With(remoteAddress:)` 로 정한다 |
+| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `ClientEntryTests`(연결 수 제한, 첫 메시지 제한 시간, 프록시가 보낸 클라이언트 주소, `/status`, `/rooms` 와 CORS), `LobbyTests`(참가 검사, 닉네임, 대기방 입장과 준비, 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(대기방 → 인게임 연결로 경기 흐름, 상태 갱신의 차이와 재동기화, 재접속, 경기 뒤 방 복귀와 다음 경기, 서버 종료. `TestClient` 는 차이로 온 상태 갱신에 맞춘 스냅샷을 채워 둔다). 소켓 없는 단위 테스트: `ConnectionRegistryTests`(연결 수 제한 규칙), `MatchmakerTests`(대기방 규칙, 준비 풀림, 복귀와 복귀 시간(가짜 시계), 방 목록 순서와 상한, 닉네임 검사, PlayerId), `PlayerConnectionTests`(보내기 큐, 로그의 토큰과 키 가림). 통합 테스트에서 두 사람을 한 방에 넣을 때는 한쪽이 방을 만들고 다른 쪽이 그 Id 로 들어온다(`MatchSteps.EnterOneRoomAsync`. 앞 테스트가 남긴 방과 섞이지 않게). 테스트 서버는 보낸 쪽 주소가 없으므로, 주소가 필요한 테스트는 `ServerFactory.With(remoteAddress:)` 로 정한다 |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 |
 | `StartServer.bat` | 같은 네트워크(LAN)에서 열기. 포트 5055, 주소 `ws://<이 PC IP>:5055/ws` |
 
@@ -71,7 +72,10 @@
 WebSocket 접속 → 연결(`PlayerConnection`)로 감쌈 → 연결 목록에 넣음(`ConnectionRegistry`) → 첫 메시지 검사(`EntryCheck`: 로비는 `JoinMatch`, 인게임은 `EnterGame`, 둘 다 프로토콜 버전과 설정 지문) → 로비(`Lobby`)나 인게임(`GameEntry`)으로 넘김 → 끝나면 보내기 큐에 남은 메시지를 보내고 닫은 뒤 목록에서 뺌.
 - **연결 수 제한**: 전체 연결 수가 `MaxConnections` 에 찼으면 `ServerFull`, 같은 주소(IP)의 연결 수가 `MaxConnectionsPerAddress` 에 찼으면 `TooManyConnections` 를 보내고 닫는다. 같은 공유기 뒤의 여러 명도 같은 주소로 보인다. 주소를 모르는 연결은 전체 수만 센다.
 - **첫 메시지 제한 시간**: 접속한 뒤 `HandshakeTimeout` 안에 첫 메시지가 오지 않으면 끊는다. 받기를 멈추면 WebSocket 이 바로 끊기므로 닫기 인사 없이 끊긴다(첫 메시지 뒤의 무응답 제한 `ConnectionTimeout` 도 같다).
-- **리버스 프록시 뒤에 배포할 때**: 모든 연결이 프록시 주소로 보여 주소별 제한이 전체 제한처럼 된다. 그때는 ASP.NET 의 Forwarded Headers 로 원래 클라이언트 주소를 읽게 한다.
+- **리버스 프록시 뒤에 배포할 때**: 서버는 믿는 프록시가 보낸 `X-Forwarded-For` 의 주소를 클라이언트 주소로 본다(`UseForwardedHeaders`). 주소별 연결 제한과 `/status` 가 이 주소를 쓴다.
+  - 같은 PC 의 프록시(루프백)는 설정 없이 믿는다. 다른 PC 의 프록시는 `Server:TrustedProxies` 에 IP 나 `주소/길이` 대역으로 넣는다. 믿지 않는 곳에서 온 이 헤더는 무시한다(주소를 속여 제한을 피하지 못하게).
+  - **프록시는 반드시 `X-Forwarded-For` 를 보내야 한다.** 보내지 않으면 모든 연결이 프록시 주소로 보여, 같은 PC 의 프록시면 `/status` 가 밖에 열리고 주소별 제한(`MaxConnectionsPerAddress`)이 모든 사용자에게 합쳐 걸린다. nginx 는 기본으로 보내지 않으므로 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 를 넣는다(WebSocket 이면 `Upgrade`, `Connection` 헤더도 넘긴다).
+  - 프록시를 한 단계만 믿는다(CDN 뒤의 nginx 처럼 두 단계면 `ForwardedHeadersOptions.ForwardLimit` 을 늘려야 한다).
 
 ### 로비 연결 하나 (`/ws`, `Lobby.RunAsync`)
 대기방에 들어감(`Matchmaker.Join`, 복귀 포함) → 방에서 `Ready` 는 `Matchmaker.SetReady` 로, `Ping` 은 `Pong`(경기 명령은 `NotReady` 로 답함) → 경기가 배정되면 서버가 닫음 → 끊기면 `Matchmaker.Leave`(그 자리를 비움).
@@ -147,8 +151,11 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `Server:HandshakeTimeout` | 10초 | 접속한 뒤 첫 메시지(참가, 입장)를 보내야 하는 시간. 넘으면 끊는다 | `ServerOptions` |
 | `Server:MaxConnections` | 500 | 동시에 열어 둘 수 있는 연결 수(로비와 인게임 연결 모두). 넘으면 새 연결을 거절한다 | `ServerOptions` |
 | `Server:MaxConnectionsPerAddress` | 10 | 한 주소(IP)에서 동시에 열어 둘 수 있는 연결 수. 넘으면 그 주소의 새 연결을 거절한다 | `ServerOptions` |
+| `Server:TrustedProxies` | 없음 | 믿을 리버스 프록시(IP 또는 `주소/길이`). 그 프록시가 보낸 `X-Forwarded-For` 를 클라이언트 주소로 본다. 같은 PC 의 프록시는 넣지 않아도 된다. 형식이 틀리면 서버가 시작하지 않는다 | `ServerOptions` |
+| `Log:Folder` | `logs` | 로그 파일 폴더(서버를 켠 폴더 기준). 하루에 한 파일(`server-날짜.log`). 비우면 파일 로그를 쓰지 않는다 | `LogOptions` |
+| `Log:RetainedFiles` | 14 | 남겨 둘 로그 파일 수. 넘으면 오래된 것부터 지운다 | `LogOptions` |
 
-**운영 확인**: 서버가 도는 PC 에서 `http://localhost:5055/status` 를 열면 지금 연결 수, 대기방 수(경기 중인 방 포함), 도는 경기 수를 JSON 으로 보여 준다(`{"connections":2,"rooms":1,"sessions":0}`). 다른 PC 에서 열면 404 다.
+**운영 확인**: 서버가 도는 PC 에서 `http://localhost:5055/status` 를 열면 지금 연결 수, 대기방 수(경기 중인 방 포함), 도는 경기 수를 JSON 으로 보여 준다(`{"connections":2,"rooms":1,"sessions":0}`). 다른 PC 에서 열거나 프록시를 거쳐 오면(`X-Forwarded-For` 의 주소가 다른 PC) 404 다.
 
 ### 연결 확인과 시간 값
 클라이언트와 맞아야 하는 확정 값이다. 운영 설정에 두지 않는다.
@@ -161,6 +168,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 ## 4. 로그와 재현
 
+- 로그는 콘솔과 파일(`Log:Folder`, 하루 한 파일, `Log:RetainedFiles` 개 보관)에 같은 수준으로 남는다. 파일은 백그라운드로 써서 잠금 안의 로그가 디스크를 기다리지 않는다(밀린 로그가 넘치면 버린다). 콘솔(특히 Windows)은 느리므로 운영에서 부하가 크면 `Logging:Console:LogLevel:Default` 를 `Warning` 으로 올리고 파일을 본다.
 - 한 줄 로그에 접속/끊김, 방 만들기와 들어가기와 나가기(그때 방 수), 경기 배정, 세션 생성과 종료(그때 도는 세션 수), 방 복귀와 돌아오지 않아 비운 자리, 입장, 명령 결과, 시간 초과, 서버 종료가 남는다. 세션 수가 다 차서 세션을 만들지 못하면 경고(`Session refused: ...`, `Room ... is ready but no session is free`), 연결을 거절하면 경고(`rejected: {코드} ({이유})`)가 남는다. 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다(좌석 토큰, 방 토큰, 플레이어 키 값은 가려진다). 참가, 방, 세션 생성과 입장 줄에는 플레이어가 `닉네임#PlayerId` 로 남는다(둘 다 공개 값).
 - 무효 처리하면 오류 로그에 `seed=... replay={...}` 가 남는다. `replay` 값을 `MatchRecord.Replay(json, GameSessionOptions.CreateGame)`(기본 `OnlineMatch.Create`)에 넣으면 같은 경기를 같은 순서로 다시 진행해 같은 예외를 낸다. 테스트로 옮겨 원인을 찾는다(`GameSessionTests.CoreException_AbortsTheMatch_AndLogsAReplayThatReproducesIt` 참고).
 - 통합 테스트(`ServerFactory`)는 경고 이상만 로그에 남긴다. 거절 테스트의 경고 몇 줄은 정상이다.
@@ -179,7 +187,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 - 클라이언트가 받는 메시지나 그 순서를 바꾸면 Unity 저장소의 `OnlineMatchClient` 도 같이 본다(특히 연결이 닫히는 순간: 클라이언트는 닫히기 전에 받은 상태와 오류로 안내를 정한다). WebSocket 흐름은 `MatchFlowTests` 에서 확인한다.
 
 ### 운영 설정 추가
-1. 그 값을 쓰는 설정 클래스(`GameHostOptions`, `GameSessionOptions`, `LobbyOptions`, `ServerOptions`)에 속성과 기본값을 넣는다. 새 클래스면 `Program.cs` 에서 `Settings<T>(services, "절 이름")` 으로 등록한다.
+1. 그 값을 쓰는 설정 클래스(`GameHostOptions`, `GameSessionOptions`, `LobbyOptions`, `ServerOptions`, `LogOptions`)에 속성과 기본값을 넣는다. 새 클래스면 `Program.cs` 에서 `Settings<T>(services, "절 이름")` 으로 등록한다.
 2. `appsettings.json` 의 `MiniChess` 절에 같은 이름으로 넣고 한 줄 설명을 단다. 기본값과 같은 값으로 둔다.
 3. 3장 "운영 설정" 표에 넣는다. 클라이언트와 맞아야 하는 값(프로토콜, 규칙)은 운영 설정에 두지 않는다.
 

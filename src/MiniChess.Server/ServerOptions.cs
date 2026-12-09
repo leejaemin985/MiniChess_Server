@@ -3,7 +3,7 @@ using MiniChess.Protocol;
 namespace MiniChess.Server;
 
 /// <summary>
-/// 연결과 참가 검사 설정. 운영 값(SendTimeout, HandshakeTimeout, MaxConnections, MaxConnectionsPerAddress)은 appsettings.json 의 "MiniChess:Server" 절에서 바꾼다.
+/// 연결과 참가 검사 설정. 운영 값(SendTimeout, HandshakeTimeout, MaxConnections, MaxConnectionsPerAddress, TrustedProxies)은 appsettings.json 의 "MiniChess:Server" 절에서 바꾼다.
 /// 프로토콜 값(ConnectionTimeout, ConfigHash)은 클라이언트와 맞아야 하므로 기본값(Protocol)을 따르며, 테스트에서만 바꾼다. 경기 운영 설정은 GameSessionOptions 에 있다.
 /// </summary>
 public sealed class ServerOptions
@@ -22,6 +22,12 @@ public sealed class ServerOptions
 
     /// <summary>한 주소(IP)에서 동시에 열어 둘 수 있는 연결 수. 넘으면 그 주소의 새 연결을 거절한다(한 곳이 자리를 다 차지하지 않게).</summary>
     public int MaxConnectionsPerAddress { get; set; } = 10;
+
+    /// <summary>
+    /// 믿을 리버스 프록시(IP 주소, 또는 "주소/길이" 대역). 여기서 온 요청은 X-Forwarded-For 의 주소를 클라이언트 주소로 본다(주소별 연결 제한, /status).
+    /// 같은 PC 의 프록시(루프백)는 넣지 않아도 믿는다. 다른 곳에서 온 X-Forwarded-For 는 무시한다.
+    /// </summary>
+    public List<string> TrustedProxies { get; set; } = new();
 
     /// <summary>클라이언트가 참가하거나 입장할 때 보내야 하는 설정 지문.</summary>
     public string ConfigHash { get; set; } = OnlineMatch.ConfigHash();

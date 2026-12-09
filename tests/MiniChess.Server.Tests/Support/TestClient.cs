@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using MiniChess.Core.Snapshots;
 using MiniChess.Protocol;
 
@@ -37,10 +38,14 @@ public sealed class TestClient : IAsyncDisposable
     public int FullUpdates { get; private set; }
 
     /// <summary>서버의 path(로비 "ws", 인게임 ProtocolInfo.GamePath)에 붙는다.</summary>
-    public static async Task<TestClient> ConnectAsync(WebApplicationFactory<Program> server, string path = "ws")
+    /// <param name="forwardedFor">주면 프록시를 거친 것처럼 X-Forwarded-For 에 이 주소를 싣는다.</param>
+    public static async Task<TestClient> ConnectAsync(WebApplicationFactory<Program> server, string path = "ws", string? forwardedFor = null)
     {
-        WebSocket socket = await server.Server.CreateWebSocketClient()
-            .ConnectAsync(new Uri(server.Server.BaseAddress, path), CancellationToken.None);
+        WebSocketClient client = server.Server.CreateWebSocketClient();
+        if (forwardedFor != null)
+            client.ConfigureRequest = request => request.Headers["X-Forwarded-For"] = forwardedFor;
+
+        WebSocket socket = await client.ConnectAsync(new Uri(server.Server.BaseAddress, path), CancellationToken.None);
         return new TestClient(socket);
     }
 

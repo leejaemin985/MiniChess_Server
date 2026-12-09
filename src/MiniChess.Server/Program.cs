@@ -1,14 +1,19 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.Extensions.Logging.Abstractions;
 using MiniChess.Protocol;
 using MiniChess.Server;
 using MiniChess.Server.Entry;
 using MiniChess.Server.Game;
 using MiniChess.Server.Matches;
+using Serilog;
+using Serilog.Extensions.Logging;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
-// 한 줄 로그 + 시각. 접속/끊김, 세션 생성과 종료, 명령 결과가 남는다.
+// 한 줄 로그 + 시각. 접속/끊김, 세션 생성과 종료, 명령 결과가 남는다. 콘솔과 파일(Log 절)에 같은 수준으로 남는다.
 // 주고받은 메시지 본문까지 보려면 appsettings 의 Logging:LogLevel 에 "MiniChess.Server.Connections": "Debug" 를 넣는다.
 builder.Logging.AddSimpleConsole(options =>
 {
@@ -16,12 +21,23 @@ builder.Logging.AddSimpleConsole(options =>
     options.TimestampFormat = "HH:mm:ss.fff ";
 });
 builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+builder.Services.AddSingleton<ILoggerProvider>(services => FileLog(services.GetRequiredService<LogOptions>()));
 
 // 서버 운영 설정(동시 세션 수, 입장/재접속 시간 등)은 appsettings.json 의 "MiniChess" 절에서 읽는다. 없는 항목은 코드의 기본값을 쓴다.
 builder.Services.AddSingleton(services => Settings<ServerOptions>(services, "Server"));
 builder.Services.AddSingleton(services => Settings<GameHostOptions>(services, "GameHost"));
 builder.Services.AddSingleton(services => Settings<GameSessionOptions>(services, "GameSession"));
 builder.Services.AddSingleton(services => Settings<LobbyOptions>(services, "Lobby"));
+builder.Services.AddSingleton(services => Settings<LogOptions>(services, "Log"));
+
+// 리버스 프록시 뒤에서는 프록시가 보낸 X-Forwarded-For 의 주소를 클라이언트 주소로 쓴다(주소별 연결 제한, /status).
+// 같은 PC 의 프록시(루프백)는 기본으로 믿고, 다른 PC 의 프록시는 Server:TrustedProxies 에 넣는다. 믿지 않는 곳에서 온 이 헤더는 무시한다(주소를 속이지 못하게).
+builder.Services.AddOptions<ForwardedHeadersOptions>().Configure<ServerOptions>((forwarded, server) =>
+{
+    forwarded.ForwardedHeaders = ForwardedHeaders.XForwardedFor;
+    foreach (string proxy in server.TrustedProxies)
+        Trust(forwarded, proxy);
+});
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<GameHost>();
 builder.Services.AddSingleton<Matchmaker>();
@@ -35,6 +51,7 @@ const string RoomListCors = "RoomList";
 builder.Services.AddCors(options => options.AddPolicy(RoomListCors, policy => policy.AllowAnyOrigin().WithMethods("GET")));
 
 WebApplication app = builder.Build();
+app.UseForwardedHeaders();
 app.UseWebSockets();
 app.UseCors();
 
@@ -54,6 +71,7 @@ app.Lifetime.ApplicationStopping.Register(() =>
 app.MapGet("/", () => "MiniChess server");
 
 // 운영 확인: 지금 연결 수, 대기방 수(경기 중인 방 포함), 도는 경기 수. 서버가 도는 PC 에서 접속할 때만 답한다.
+// 프록시를 거쳐 온 요청은 X-Forwarded-For 의 클라이언트 주소로 보므로 답하지 않는다(프록시가 그 헤더를 보내야 한다. README 3장).
 app.MapGet("/status", (HttpContext context) => IsLocal(context.Connection.RemoteIpAddress)
     ? Results.Json(new { connections = connections.Count, rooms = matchmaker.RoomCount, sessions = games.Count })
     : Results.NotFound());
@@ -93,6 +111,45 @@ void MapClientSocket(string path, Func<ClientEntry, WebSocket, IPAddress?, Cance
 
 // 서버가 도는 PC 에서 온 요청인지(루프백 주소). 주소를 모르면 아니다.
 static bool IsLocal(IPAddress? address) => address != null && IPAddress.IsLoopback(address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address);
+
+// 믿을 프록시 하나(IP 주소, 또는 "주소/길이" 대역)를 더한다. 형식이 틀리면 서버가 시작하지 않는다.
+static void Trust(ForwardedHeadersOptions forwarded, string proxy)
+{
+    string[] parts = proxy.Trim().Split('/');
+    if (parts.Length == 1 && IPAddress.TryParse(parts[0], out IPAddress? address))
+    {
+        forwarded.KnownProxies.Add(address);
+        return;
+    }
+
+    if (parts.Length == 2 && IPAddress.TryParse(parts[0], out IPAddress? prefix) && int.TryParse(parts[1], out int length)
+        && length >= 0 && length <= (prefix.AddressFamily == AddressFamily.InterNetwork ? 32 : 128))
+    {
+        forwarded.KnownNetworks.Add(new Microsoft.AspNetCore.HttpOverrides.IPNetwork(prefix, length));
+        return;
+    }
+
+    throw new FormatException($"MiniChess:Server:TrustedProxies 의 \"{proxy}\" 는 IP 주소나 \"주소/길이\" 대역이 아니다");
+}
+
+// 파일 로그: Log:Folder 에 하루 한 파일(server-날짜.log). 어느 수준까지 남길지는 콘솔과 같은 Logging:LogLevel 이 정한다.
+// 백그라운드로 쓰므로 잠금 안에서 남기는 로그가 디스크를 기다리지 않는다(밀린 로그가 넘치면 버린다). 폴더를 비우면 쓰지 않는다.
+static ILoggerProvider FileLog(LogOptions options)
+{
+    if (string.IsNullOrWhiteSpace(options.Folder))
+        return NullLoggerProvider.Instance;
+
+    Serilog.Core.Logger logger = new LoggerConfiguration()
+        .MinimumLevel.Verbose()
+        .WriteTo.Async(sink => sink.File(
+            Path.Combine(options.Folder, "server-.log"),
+            rollingInterval: RollingInterval.Day,
+            retainedFileCountLimit: options.RetainedFiles,
+            rollOnFileSizeLimit: true,
+            outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} {Level:u3} {SourceContext}: {Message:lj}{NewLine}{Exception}"))
+        .CreateLogger();
+    return new SerilogLoggerProvider(logger, dispose: true);
+}
 
 // appsettings 의 "MiniChess:{section}" 절을 설정 객체에 읽어 넣는다. 오타 난 항목은 무시하지 않고 오류로 알린다.
 static T Settings<T>(IServiceProvider services, string section) where T : new()

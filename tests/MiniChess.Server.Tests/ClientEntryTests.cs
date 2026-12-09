@@ -11,7 +11,7 @@ using static MiniChess.Server.Tests.Support.MatchSteps;
 namespace MiniChess.Server.Tests;
 
 /// <summary>
-/// 연결의 입구(진입 계층): 연결 수 제한(전체, 주소별), 첫 메시지 제한 시간, 운영 확인 주소(/status), 방 목록(/rooms).
+/// 연결의 입구(진입 계층): 연결 수 제한(전체, 주소별), 첫 메시지 제한 시간, 프록시가 보낸 클라이언트 주소(X-Forwarded-For), 운영 확인 주소(/status), 방 목록(/rooms).
 /// 첫 메시지의 종류와 버전 검사는 LobbyTests, GameEntryTests 가 본다. 제한 규칙의 세부는 ConnectionRegistryTests 가 소켓 없이 본다.
 /// </summary>
 public class ClientEntryTests : IClassFixture<ServerFactory>
@@ -87,6 +87,54 @@ public class ClientEntryTests : IClassFixture<ServerFactory>
         Assert.Equal((1, 1, 0), (status.GetProperty("connections").GetInt32(), status.GetProperty("rooms").GetInt32(), status.GetProperty("sessions").GetInt32()));
         var remote = _server.With(remoteAddress: Home);
         Assert.Equal(HttpStatusCode.NotFound, (await remote.CreateClient().GetAsync("/status")).StatusCode);
+    }
+
+    // 같은 PC 의 프록시 뒤에서는 X-Forwarded-For 의 주소로 연결 수를 세고, 프록시를 거쳐 온 /status 요청에는 답하지 않는다.
+    [Fact]
+    public async Task BehindALocalProxy_TheForwardedAddressCounts_AndStatusIsHidden()
+    {
+        var server = _server.With(server: options => options.MaxConnectionsPerAddress = 1, remoteAddress: IPAddress.Loopback);
+        await using TestClient a = await TestClient.ConnectAsync(server, forwardedFor: "203.0.113.5");
+        await WaitInRoomAsync(a);
+        await using TestClient b = await TestClient.ConnectAsync(server, forwardedFor: "203.0.113.6");
+        await WaitInRoomAsync(b);
+
+        await using TestClient again = await TestClient.ConnectAsync(server, forwardedFor: "203.0.113.5");
+        Assert.Equal(ConnectionErrors.TooManyConnections, await again.NextErrorAsync());
+
+        using var proxied = new HttpRequestMessage(HttpMethod.Get, "/status");
+        proxied.Headers.Add("X-Forwarded-For", "203.0.113.5");
+        Assert.Equal(HttpStatusCode.NotFound, (await server.CreateClient().SendAsync(proxied)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await server.CreateClient().GetAsync("/status")).StatusCode);
+    }
+
+    // 믿지 않는 곳에서 온 X-Forwarded-For 는 무시한다(주소를 속여 연결 제한을 피하지 못한다). TrustedProxies 에 넣은 대역의 프록시는 믿는다.
+    [Fact]
+    public async Task ForwardedAddress_IsIgnoredFromAnUntrustedSender_AndTrustedFromAListedNetwork()
+    {
+        var untrusted = _server.With(server: options => options.MaxConnectionsPerAddress = 1, remoteAddress: Home);
+        await using TestClient first = await TestClient.ConnectAsync(untrusted, forwardedFor: "203.0.113.5");
+        await WaitInRoomAsync(first);
+        await using TestClient spoofed = await TestClient.ConnectAsync(untrusted, forwardedFor: "203.0.113.6");
+        Assert.Equal(ConnectionErrors.TooManyConnections, await spoofed.NextErrorAsync());
+
+        var trusted = _server.With(
+            server: options => { options.MaxConnectionsPerAddress = 1; options.TrustedProxies.Add("192.168.0.0/24"); }, remoteAddress: Home);
+        await using TestClient one = await TestClient.ConnectAsync(trusted, forwardedFor: "203.0.113.5");
+        await WaitInRoomAsync(one);
+        await using TestClient other = await TestClient.ConnectAsync(trusted, forwardedFor: "203.0.113.6");
+        await WaitInRoomAsync(other);
+    }
+
+    // 믿을 프록시 설정의 형식이 틀리면 서버가 시작하지 않는다.
+    [Fact]
+    public void MalformedTrustedProxy_StopsTheServerFromStarting()
+    {
+        var server = _server.With(server: options => options.TrustedProxies.Add("not-an-address"));
+
+        Exception error = Assert.ThrowsAny<Exception>(() => server.CreateClient());
+
+        Assert.Contains("TrustedProxies", error.ToString());
     }
 
     // 방 목록(/rooms)은 누구에게나 방마다 Id, 인원, 상태를 JSON 으로 보여 주고, 웹 빌드가 다른 주소에서 부를 수 있게 CORS 를 연다.
