@@ -11,7 +11,7 @@ using static MiniChess.Server.Tests.Support.MatchSteps;
 namespace MiniChess.Server.Tests;
 
 /// <summary>
-/// 연결의 입구(진입 계층): 연결 수 제한(전체, 주소별), 첫 메시지 제한 시간, 운영 확인 주소(/status).
+/// 연결의 입구(진입 계층): 연결 수 제한(전체, 주소별), 첫 메시지 제한 시간, 운영 확인 주소(/status), 방 목록(/rooms).
 /// 첫 메시지의 종류와 버전 검사는 LobbyTests, GameEntryTests 가 본다. 제한 규칙의 세부는 ConnectionRegistryTests 가 소켓 없이 본다.
 /// </summary>
 public class ClientEntryTests : IClassFixture<ServerFactory>
@@ -87,6 +87,25 @@ public class ClientEntryTests : IClassFixture<ServerFactory>
         Assert.Equal((1, 1, 0), (status.GetProperty("connections").GetInt32(), status.GetProperty("rooms").GetInt32(), status.GetProperty("sessions").GetInt32()));
         var remote = _server.With(remoteAddress: Home);
         Assert.Equal(HttpStatusCode.NotFound, (await remote.CreateClient().GetAsync("/status")).StatusCode);
+    }
+
+    // 방 목록(/rooms)은 누구에게나 방마다 Id, 인원, 상태를 JSON 으로 보여 주고, 웹 빌드가 다른 주소에서 부를 수 있게 CORS 를 연다.
+    [Fact]
+    public async Task RoomList_ShowsTheRooms_ToAnyone_FromAnyOrigin()
+    {
+        var server = _server.With(remoteAddress: Home);
+        await using TestClient waiter = await TestClient.ConnectAsync(server);
+        string roomId = (await WaitInRoomAsync(waiter)).GetProperty("RoomId").GetString()!;
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/" + ProtocolInfo.RoomsPath);
+        request.Headers.Add("Origin", "https://example.github.io");
+        using HttpResponseMessage response = await server.CreateClient().SendAsync(request);
+
+        RoomSummary room = Assert.Single(ProtocolJson.DecodeRoomList(await response.Content.ReadAsStringAsync())!.Rooms);
+        Assert.Equal((roomId, 1, false, true), (room.RoomId, room.MemberCount, room.Playing, room.CanEnter));
+        Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("*", Assert.Single(response.Headers.GetValues("Access-Control-Allow-Origin")));
+        Assert.True(response.Headers.CacheControl?.NoStore);
     }
 
     private static ConnectionRegistry ConnectionsOf(WebApplicationFactory<Program> server) => server.Services.GetRequiredService<ConnectionRegistry>();

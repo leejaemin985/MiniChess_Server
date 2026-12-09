@@ -10,7 +10,7 @@ using MiniChess.Server.Tests.Support;
 namespace MiniChess.Server.Tests;
 
 /// <summary>
-/// 대기방 규칙: 방 만들기와 들어가기, 준비와 경기 배정, 새 사람이 오면 풀리는 준비, 경기 뒤 방 복귀와 복귀 시간, 가득 찬 서버, 퇴장, 서버 종료.
+/// 대기방 규칙: 방 만들기와 들어가기, 준비와 경기 배정, 새 사람이 오면 풀리는 준비, 경기 뒤 방 복귀와 복귀 시간, 가득 찬 서버, 퇴장, 방 목록, 서버 종료.
 /// 가짜 연결과 가짜 시계로 소켓 없이 본다. 경기 종료는 아무도 들어가지 않아 입장 시간 초과로 취소되게 해서 만든다(취소도 방으로 돌아온다).
 /// </summary>
 public class MatchmakerTests
@@ -24,10 +24,10 @@ public class MatchmakerTests
         (_games, _matchmaker) = Create(maxSessions: 100);
     }
 
-    private (GameHost Games, Matchmaker Matchmaker) Create(int maxSessions)
+    private (GameHost Games, Matchmaker Matchmaker) Create(int maxSessions, LobbyOptions? lobby = null)
     {
         var games = new GameHost(new GameHostOptions { MaxSessions = maxSessions }, new GameSessionOptions(), _time, NullLoggerFactory.Instance);
-        return (games, new Matchmaker(games, new LobbyOptions(), _time, NullLogger<Matchmaker>.Instance));
+        return (games, new Matchmaker(games, lobby ?? new LobbyOptions(), _time, NullLogger<Matchmaker>.Instance));
     }
 
     // 빠른 입장은 들어갈 수 있는 방이 없으면 방을 만들고, 다음 사람은 그 방에 들어온다. 방 상태는 각자의 자리와 토큰으로 간다.
@@ -189,6 +189,35 @@ public class MatchmakerTests
         _matchmaker.Leave(second);
         Assert.Equal(0, _matchmaker.RoomCount);
         Assert.Equal(ConnectionErrors.RoomNotFound, Join(new FakeClient("guest"), MatchMode.JoinRoom, left.RoomId)?.Code);
+    }
+
+    // 방 목록은 들어갈 수 있는 방이 먼저, 그 안에서는 오래된 방이 먼저이고 방마다 Id, 인원, 상태만 싣는다. 상한을 넘는 방은 싣지 않는다.
+    [Fact]
+    public void RoomList_PutsEnterableRoomsFirst_OldestFirst_UpToTheLimit()
+    {
+        (_, Matchmaker limited) = Create(maxSessions: 100, new LobbyOptions { RoomListLimit = 2 });
+        foreach (Matchmaker matchmaker in new[] { _matchmaker, limited })
+        {
+            var (a, b) = FillARoom(matchmaker);
+            matchmaker.SetReady(a, true);
+            matchmaker.SetReady(b, true);
+            var (full, _) = FillARoom(matchmaker);
+            var open = new FakeClient("open");
+            Join(matchmaker, open, MatchMode.CreateRoom);
+            var newer = new FakeClient("newer");
+            Join(matchmaker, newer, MatchMode.CreateRoom);
+
+            List<RoomSummary> rooms = matchmaker.ListRooms().Rooms;
+
+            string[] expected = new[] { StateOf(open).RoomId, StateOf(newer).RoomId, StateOf(a).RoomId, StateOf(full).RoomId }
+                .Take(matchmaker == limited ? 2 : 4).ToArray();
+            Assert.Equal(expected, rooms.Select(room => room.RoomId));
+        }
+
+        List<RoomSummary> all = _matchmaker.ListRooms().Rooms;
+        Assert.Equal(
+            new[] { (1, 2, false, true), (1, 2, false, true), (2, 2, true, false), (2, 2, false, false) },
+            all.Select(room => (room.MemberCount, room.Capacity, room.Playing, room.CanEnter)));
     }
 
     // 서버를 끄면 방에 있던 사람들에게 서버 점검을 알리고 닫는다. 그 뒤의 참가는 거절한다.

@@ -30,8 +30,13 @@ builder.Services.AddSingleton<GameEntry>();
 builder.Services.AddSingleton<ConnectionRegistry>();
 builder.Services.AddSingleton<ClientEntry>();
 
+// 방 목록은 웹 빌드가 다른 주소(페이지 주소)에서 부르므로 그 경로에만 CORS 를 연다(읽기 전용 공개 정보).
+const string RoomListCors = "RoomList";
+builder.Services.AddCors(options => options.AddPolicy(RoomListCors, policy => policy.AllowAnyOrigin().WithMethods("GET")));
+
 WebApplication app = builder.Build();
 app.UseWebSockets();
+app.UseCors();
 
 // 서버를 끌 때(Ctrl+C 등): 연결이 끊기기 전에 대기방을 닫고(방에 있던 연결도 닫음), 남은 경기를 승자 없이 끝내고,
 // 마지막으로 남은 연결(첫 메시지 전 등)을 닫는다. 이렇게 하지 않으면 서버가 연결을 끊는 순서대로 먼저 끊긴 쪽이 진다.
@@ -52,6 +57,15 @@ app.MapGet("/", () => "MiniChess server");
 app.MapGet("/status", (HttpContext context) => IsLocal(context.Connection.RemoteIpAddress)
     ? Results.Json(new { connections = connections.Count, rooms = matchmaker.RoomCount, sessions = games.Count })
     : Results.NotFound());
+
+// 방 목록(HTTP GET, Protocol 의 ProtocolInfo.RoomsPath): 방마다 Id, 인원, 상태(Matchmaker.ListRooms). 로그인 없이 누구나 본다.
+// 요청 수 제한은 아직 두지 않는다. 필요해지면 ASP.NET 의 엔드포인트별 제한(RequireRateLimiting)을 여기와 접속 지점에 붙인다.
+app.MapGet("/" + ProtocolInfo.RoomsPath, (HttpContext context, Matchmaker rooms) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return Results.Text(ProtocolJson.Encode(rooms.ListRooms()), "application/json", System.Text.Encoding.UTF8);
+    })
+    .RequireCors(RoomListCors);
 
 // 클라이언트 접속 지점(WebSocket). 메시지 형식은 MiniChess.Protocol.ProtocolJson 참고. 연결 하나의 처리는 ClientEntry 가 맡는다.
 // 로비 연결: 대기방 참가(JoinMatch)와 준비. 두 사람이 모두 준비하면 경기 배정(GameAssigned)을 보내고 닫는다. 경기가 끝나면 새 로비 연결로 방에 돌아온다.

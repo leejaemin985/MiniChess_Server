@@ -14,6 +14,7 @@ namespace MiniChess.Server.Matches;
 ///   - 세션 수가 다 차서 세션을 만들 수 없으면 준비를 마친 방은 그대로 두었다가, 다른 세션이 끝나면 다시 시도한다.
 ///   - 경기가 끝나면(GameHost.SessionEnded, 취소 포함) 자리 주인이 방 토큰으로 돌아온다(ReturnToRoom). LobbyOptions.ReturnTimeout 안에 돌아오지 않은 자리는 비운다.
 ///   - 방에 있는 연결이 끊기면 그 자리를 비운다. 자리가 모두 빠진 방은 사라진다.
+///   - 방 목록(ListRooms)은 방마다 Id, 인원, 상태만 내준다. 고른 방에는 방 입장으로 들어온다.
 /// 모든 처리를 잠금 하나로 차례로 한다. 잠금 안에서는 세션 생성(0.05ms 수준)과 보내기 큐에 넣기만 하고 네트워크를 기다리지 않는다.
 /// 경기 종료 알림은 끝나는 세션의 잠금 안에서 오므로, 잠금 순서는 세션 → 이 잠금 → GameHost 다(이 잠금 안에서 세션을 부르지 않는다).
 /// 연결은 IGameClient 로만 다룬다(누가 연결을 받는지 모른다).
@@ -47,6 +48,28 @@ public sealed class Matchmaker
         {
             lock (_gate)
                 return _rooms.Count;
+        }
+    }
+
+    /// <summary>
+    /// 방 목록(HTTP GET /rooms 의 답). 들어갈 수 있는 방(Room.CanEnter)이 먼저, 그 안에서는 오래된 방이 먼저이고 LobbyOptions.RoomListLimit 개까지 싣는다.
+    /// 누구나 보는 목록이라 방마다 Id, 인원, 상태만 싣는다(닉네임은 싣지 않는다).
+    /// </summary>
+    public RoomListResponse ListRooms()
+    {
+        lock (_gate)
+        {
+            return new RoomListResponse
+            {
+                Rooms = _rooms.List()
+                    .OrderByDescending(room => room.CanEnter)
+                    .Take(_options.RoomListLimit)
+                    .Select(room => new RoomSummary
+                    {
+                        RoomId = room.Id, MemberCount = room.Seats.Count, Capacity = Room.Capacity, Playing = room.IsPlaying, CanEnter = room.CanEnter,
+                    })
+                    .ToList(),
+            };
         }
     }
 
