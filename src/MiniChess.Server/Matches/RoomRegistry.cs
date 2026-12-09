@@ -5,7 +5,7 @@ using MiniChess.Server.Game;
 namespace MiniChess.Server.Matches;
 
 /// <summary>
-/// 서버의 대기방 목록. 방 Id, 방에 있는 연결, 배정한 세션 Id 로 방을 찾고, 들어갈 수 있는 방을 오래된 것부터 찾는다.
+/// 서버의 대기방 목록. 방 Id, 방에 있는 연결, 배정한 세션 Id 로 방을 찾고, 들어갈 수 있는 방을 오래된 것부터 찾는다. 서버 자리 대기열도 둔다.
 /// 자리가 모두 빠진 방은 목록에서 빠진다. 스레드 안전하지 않다. Matchmaker 의 잠금 안에서만 쓴다.
 /// </summary>
 public sealed class RoomRegistry
@@ -17,7 +17,26 @@ public sealed class RoomRegistry
     private readonly Dictionary<IGameClient, Room> _byClient = new();
     private readonly Dictionary<string, Room> _bySession = new();
 
+    /// <summary>서버 자리 대기열: 둘 다 준비했지만 세션 수가 다 차 경기를 시작하지 못한 방, 기다리기 시작한 차례대로.</summary>
+    private readonly List<Room> _sessionQueue = new();
+
     public int Count => _rooms.Count;
+
+    /// <summary>서버 자리를 기다리는 방들(맨 앞이 다음 차례).</summary>
+    public IReadOnlyList<Room> SessionQueue => _sessionQueue;
+
+    /// <summary>방을 서버 자리 대기열 맨 뒤에 세운다. 이미 서 있으면 그대로다.</summary>
+    public void Enqueue(Room room)
+    {
+        if (!_sessionQueue.Contains(room))
+            _sessionQueue.Add(room);
+    }
+
+    /// <summary>방을 서버 자리 대기열에서 뺀다. 서 있었으면 true.</summary>
+    public bool Unqueue(Room room) => _sessionQueue.Remove(room);
+
+    /// <summary>서버 자리 대기 순번(1 이 다음 차례). 기다리지 않으면 0.</summary>
+    public int QueuePositionOf(Room room) => _sessionQueue.IndexOf(room) + 1;
 
     /// <summary>만든 차례대로의 방들(지금 목록의 복사본).</summary>
     public IReadOnlyList<Room> List() => _rooms.ToList();
@@ -102,9 +121,10 @@ public sealed class RoomRegistry
         return true;
     }
 
-    /// <summary>방을 없앤다(마지막 자리가 빠짐, 서버 종료). 방에 있던 연결과 배정한 세션도 목록에서 빠지고, 복귀 타이머를 멈춘다.</summary>
+    /// <summary>방을 없앤다(마지막 자리가 빠짐, 서버 종료). 방에 있던 연결과 배정한 세션도 목록에서 빠지고, 서버 자리 대기열에서도 빠지며, 복귀 타이머를 멈춘다.</summary>
     public void Remove(Room room)
     {
+        _sessionQueue.Remove(room);
         foreach (RoomSeat seat in room.Seats)
         {
             if (seat.Client != null)

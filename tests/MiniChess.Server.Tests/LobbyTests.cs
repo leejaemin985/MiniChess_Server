@@ -166,7 +166,7 @@ public class LobbyTests : IClassFixture<ServerFactory>
         Assert.Equal(ConnectionErrors.RoomNotFound, await guest.NextErrorAsync());
     }
 
-    // 세션 수가 다 차면 준비를 마친 방은 기다리다, 다른 경기가 끝나 자리가 나면 경기를 배정받는다.
+    // 세션 수가 다 차면 준비를 마친 방은 서버 자리 대기열에 서서 순번(1)을 받고, 다른 경기가 끝나 자리가 나면 경기를 배정받는다.
     [Fact]
     public async Task FullServer_TheReadyRoomWaits_UntilAGameEnds()
     {
@@ -178,8 +178,11 @@ public class LobbyTests : IClassFixture<ServerFactory>
         await EnterOneRoomAsync(c, d);
 
         await ReadyBothAsync(c, d);
-        await c.SendAsync(new PingMessage());
-        await c.NextAsync("Pong");
+        JsonElement state;
+        do
+            state = await c.NextAsync("RoomState");
+        while (state.GetProperty("SessionQueuePosition").GetInt32() == 0);
+        Assert.Equal(1, state.GetProperty("SessionQueuePosition").GetInt32());
         Assert.Equal(1, server.Services.GetRequiredService<GameHost>().Count);
 
         await a.DisposeAsync();

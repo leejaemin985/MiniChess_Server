@@ -11,7 +11,8 @@ namespace MiniChess.Server.Matches;
 ///   - 빠른 입장: 들어갈 수 있는 방 중 가장 오래된 곳에 들어가고, 없으면 방을 만든다. 방 만들기: 새 방을 만든다. 방 입장: 그 Id 의 방에 들어간다.
 ///   - 새 사람이 들어오면 모두의 준비가 풀린다. 두 사람이 모두 방에 있고 준비하면 인게임 세션을 만들어(GameHost.TryCreate)
 ///     자리마다 좌석 토큰을 담은 경기 배정(GameAssignedMessage)을 보내고 로비 연결을 닫는다. 첫 자리가 Player1 이다. 자리와 방은 남는다.
-///   - 세션 수가 다 차서 세션을 만들 수 없으면 준비를 마친 방은 그대로 두었다가, 다른 세션이 끝나면 다시 시도한다.
+///   - 세션 수가 다 차서 세션을 만들 수 없으면 준비를 마친 방은 서버 자리 대기열(RoomRegistry.SessionQueue)에 준비를 마친 순서대로 서고,
+///     방 상태로 순번을 받는다. 다른 세션이 끝나면 맨 앞부터 시작한다. 준비를 풀거나 나가면 대기열에서 빠지고 뒤의 방들의 순번이 당겨진다.
 ///   - 경기가 끝나면(GameHost.SessionEnded, 취소 포함) 자리 주인이 방 토큰으로 돌아온다(ReturnToRoom). LobbyOptions.ReturnTimeout 안에 돌아오지 않은 자리는 비운다.
 ///   - 방에 있는 연결이 끊기면 그 자리를 비운다. 자리가 모두 빠진 방은 사라진다.
 ///   - 방 목록(ListRooms)은 방마다 Id, 인원, 상태만 내준다. 고른 방에는 방 입장으로 들어온다.
@@ -123,7 +124,10 @@ public sealed class Matchmaker
         }
     }
 
-    /// <summary>방에서 준비하거나 준비를 푼다. 방에 없거나 경기 중이면 무시한다. 두 사람이 모두 준비했으면 경기를 배정한다.</summary>
+    /// <summary>
+    /// 방에서 준비하거나 준비를 푼다. 방에 없거나 경기 중이면 무시한다. 두 사람이 모두 준비했으면 경기를 배정하고, 서버 자리가 없으면 대기열에 세운다.
+    /// 서버 자리를 기다리던 방이 준비를 풀면 대기열에서 빠진다(뒤의 방들은 한 칸씩 앞으로).
+    /// </summary>
     public void SetReady(IGameClient client, bool ready)
     {
         lock (_gate)
@@ -134,12 +138,18 @@ public sealed class Matchmaker
                 return;
 
             seat.Ready = ready;
+            bool leftQueue = !ready && _rooms.Unqueue(room);
             SendState(room);
+            if (leftQueue)
+                SendQueueStates();
             TryStart(room);
         }
     }
 
-    /// <summary>로비 연결이 끊겼다. 그 자리를 비운다(방이 비면 방도 사라진다). 경기가 배정되어 이미 자리에서 떨어진 연결이면 할 일이 없다.</summary>
+    /// <summary>
+    /// 로비 연결이 끊겼다. 그 자리를 비운다(방이 비면 방도 사라진다). 서버 자리를 기다리던 방이면 대기열에서 빠진다.
+    /// 경기가 배정되어 이미 자리에서 떨어진 연결이면 할 일이 없다.
+    /// </summary>
     public void Leave(IGameClient client)
     {
         lock (_gate)
@@ -149,10 +159,13 @@ public sealed class Matchmaker
             if (room == null || seat == null)
                 return;
 
+            bool leftQueue = _rooms.Unqueue(room);
             bool gone = _rooms.Vacate(room, seat);
             _logger.LogInformation("{Client} ({Player}) left room {Room}; {Count} rooms", client.Id, seat.Player, room.Id, _rooms.Count);
             if (!gone)
                 SendState(room);
+            if (leftQueue)
+                SendQueueStates();
         }
     }
 
@@ -221,20 +234,49 @@ public sealed class Matchmaker
     }
 
     /// <summary>
-    /// 방의 두 사람이 모두 준비했으면 경기를 배정한다(_gate 안에서): 준비를 풀고, 자리마다 좌석 토큰을 보내고 로비 연결을 닫는다(자리는 남는다).
-    /// 세션을 만들 수 없으면(세션 수가 다 참) 그대로 두고 false. 다른 세션이 끝나면 다시 시도한다.
+    /// 방의 두 사람이 모두 준비했으면 경기를 배정한다(_gate 안에서). 서버 자리 대기열에 먼저 선 방이 있거나 세션을 만들 수 없으면(세션 수가 다 참)
+    /// 대기열 맨 뒤에 세우고 순번을 알린다. 다른 세션이 끝나면 대기열 맨 앞부터 시작한다(StartQueued).
     /// </summary>
-    private bool TryStart(Room room)
+    private void TryStart(Room room)
     {
-        if (!room.IsReadyToStart)
-            return false;
+        if (!room.IsReadyToStart || _rooms.QueuePositionOf(room) > 0)
+            return;
+        if (_rooms.SessionQueue.Count == 0 && Assign(room))
+            return;
 
+        _rooms.Enqueue(room);
+        _logger.LogWarning("Room {Room} is ready but no session is free; queued at {Position}", room.Id, _rooms.QueuePositionOf(room));
+        SendState(room);
+    }
+
+    /// <summary>서버 자리 대기열 맨 앞부터 세션이 만들어지는 만큼 경기를 배정하고(_gate 안에서), 남은 방들에 바뀐 순번을 알린다.</summary>
+    private void StartQueued()
+    {
+        bool moved = false;
+        while (_rooms.SessionQueue.Count > 0)
+        {
+            // 준비를 풀거나 나가면 대기열에서 빠지므로 맨 앞은 늘 준비를 마친 방이다. 아니면 배정하지 않고 뺀다.
+            Room head = _rooms.SessionQueue[0];
+            if (head.IsReadyToStart && !Assign(head))
+                break;
+
+            _rooms.Unqueue(head);
+            moved = true;
+        }
+
+        if (moved)
+            SendQueueStates();
+    }
+
+    /// <summary>
+    /// 세션을 만들어 방에 경기를 배정한다(_gate 안에서, 두 사람이 모두 준비한 방): 준비를 풀고, 자리마다 좌석 토큰을 보내고 로비 연결을 닫는다(자리는 남는다).
+    /// 세션을 만들 수 없으면(세션 수가 다 참, 서버 종료 중) 아무것도 바꾸지 않고 false.
+    /// </summary>
+    private bool Assign(Room room)
+    {
         GameSessionTicket? ticket = _games.TryCreate(room.Seats[0].Player, room.Seats[1].Player);
         if (ticket == null)
-        {
-            _logger.LogWarning("Room {Room} is ready but no session is free; it waits for one", room.Id);
             return false;
-        }
 
         _rooms.StartSession(room, ticket.SessionId);
         _logger.LogInformation("Room {Room} assigned to session {Session}", room.Id, ticket.SessionId);
@@ -253,7 +295,7 @@ public sealed class Matchmaker
 
     /// <summary>
     /// 세션이 끝났다(끝나는 세션의 잠금 안에서 온다). 그 세션의 방은 자리 주인이 돌아오기를 기다리고, 시간이 지나면 돌아오지 않은 자리를 비운다.
-    /// 세션 자리가 났으므로 준비를 마치고 기다리던 방을 시작한다.
+    /// 세션 자리가 났으므로 서버 자리 대기열 맨 앞부터 시작한다.
     /// </summary>
     private void OnSessionEnded(string sessionId)
     {
@@ -275,11 +317,7 @@ public sealed class Matchmaker
                 SendState(room);
             }
 
-            foreach (Room waiting in _rooms.List())
-            {
-                if (waiting.IsReadyToStart && !TryStart(waiting))
-                    break;
-            }
+            StartQueued();
         }
     }
 
@@ -308,16 +346,27 @@ public sealed class Matchmaker
         }
     }
 
-    /// <summary>방에 있는 사람마다 그 사람 시점의 방 상태(자기 자리와 방 토큰)를 보낸다(_gate 안에서).</summary>
-    private static void SendState(Room room)
+    /// <summary>서버 자리를 기다리는 방마다 방 상태(바뀐 순번)를 보낸다(_gate 안에서). 대기열에서 방이 빠지면 뒤의 방들의 순번이 당겨진다.</summary>
+    private void SendQueueStates()
+    {
+        foreach (Room queued in _rooms.SessionQueue)
+            SendState(queued);
+    }
+
+    /// <summary>방에 있는 사람마다 그 사람 시점의 방 상태(자기 자리와 방 토큰, 서버 자리 대기 순번)를 보낸다(_gate 안에서).</summary>
+    private void SendState(Room room)
     {
         List<RoomMember> members = room.Seats
             .Select(seat => new RoomMember { Nickname = seat.Player.Nickname, PlayerId = seat.Player.PlayerId, Ready = seat.Ready, InRoom = seat.InRoom })
             .ToList();
+        int queuePosition = _rooms.QueuePositionOf(room);
         for (int i = 0; i < room.Seats.Count; i++)
         {
             RoomSeat seat = room.Seats[i];
-            seat.Client?.Send(new RoomStateMessage { RoomId = room.Id, RoomToken = seat.Token.Value, Members = members, YourIndex = i });
+            seat.Client?.Send(new RoomStateMessage
+            {
+                RoomId = room.Id, RoomToken = seat.Token.Value, Members = members, YourIndex = i, SessionQueuePosition = queuePosition,
+            });
         }
     }
 }

@@ -10,7 +10,7 @@ using MiniChess.Server.Tests.Support;
 namespace MiniChess.Server.Tests;
 
 /// <summary>
-/// 대기방 규칙: 방 만들기와 들어가기, 준비와 경기 배정, 새 사람이 오면 풀리는 준비, 경기 뒤 방 복귀와 복귀 시간, 가득 찬 서버, 퇴장, 방 목록, 서버 종료.
+/// 대기방 규칙: 방 만들기와 들어가기, 준비와 경기 배정, 새 사람이 오면 풀리는 준비, 경기 뒤 방 복귀와 복귀 시간, 가득 찬 서버와 서버 자리 대기열, 퇴장, 방 목록, 서버 종료.
 /// 가짜 연결과 가짜 시계로 소켓 없이 본다. 경기 종료는 아무도 들어가지 않아 입장 시간 초과로 취소되게 해서 만든다(취소도 방으로 돌아온다).
 /// </summary>
 public class MatchmakerTests
@@ -153,7 +153,7 @@ public class MatchmakerTests
         Assert.Equal(2, StateOf(takeover).Members.Count);
     }
 
-    // 세션 수가 다 차면 준비를 마친 방은 그대로 기다리고(아무도 거절하거나 닫지 않는다), 다른 경기가 끝나 자리가 나면 경기를 배정받는다.
+    // 세션 수가 다 차면 준비를 마친 방은 서버 자리 대기열에서 순번을 받아 기다리고(아무도 거절하거나 닫지 않는다), 다른 경기가 끝나 자리가 나면 경기를 배정받는다.
     [Fact]
     public void FullServer_TheReadyRoomWaits_UntilASessionEnds()
     {
@@ -168,11 +168,46 @@ public class MatchmakerTests
         Assert.Equal(1, games.Count);
         Assert.Empty(c.Received.OfType<GameAssignedMessage>());
         Assert.Null(c.ClosedWith);
+        Assert.Equal((1, 1), (StateOf(c).SessionQueuePosition, StateOf(d).SessionQueuePosition));
+        Assert.Equal(0, StateOf(a).SessionQueuePosition);
 
         _time.Advance(new GameSessionOptions().EnterTimeout);   // a, b 가 들어가지 않아 그 경기가 취소된다
 
         Assert.Equal(c.Last<GameAssignedMessage>().SessionId, d.Last<GameAssignedMessage>().SessionId);
         Assert.Equal(1, games.Count);
+    }
+
+    // 서버 자리 대기열은 방을 만든 순서가 아니라 준비를 마친 순서다. 준비를 풀거나 나가면 빠지고 뒤의 방들이 당겨지며, 다시 준비하면 맨 뒤에 선다.
+    // 자리가 나면 맨 앞 방부터 시작한다.
+    [Fact]
+    public void SessionQueue_FollowsTheReadyOrder_AndStepsOutOnUnreadyOrLeave()
+    {
+        (_, Matchmaker full) = Create(maxSessions: 1);
+        var (a, b) = FillARoom(full);
+        ReadyBoth(full, a, b);                      // 하나뿐인 세션을 쓴다
+        var (older, olderMate) = FillARoom(full);
+        var (newer, newerMate) = FillARoom(full);
+        var (third, thirdMate) = FillARoom(full);
+
+        ReadyBoth(full, newer, newerMate);
+        ReadyBoth(full, older, olderMate);
+        ReadyBoth(full, third, thirdMate);
+        Assert.Equal((1, 2, 3), (StateOf(newer).SessionQueuePosition, StateOf(older).SessionQueuePosition, StateOf(third).SessionQueuePosition));
+
+        full.SetReady(older, false);
+        Assert.Equal((0, 2), (StateOf(olderMate).SessionQueuePosition, StateOf(thirdMate).SessionQueuePosition));
+        full.SetReady(older, true);
+        Assert.Equal(3, StateOf(older).SessionQueuePosition);
+
+        full.Leave(newerMate);
+        Assert.Equal(0, StateOf(newer).SessionQueuePosition);
+        Assert.Equal((1, 2), (StateOf(third).SessionQueuePosition, StateOf(older).SessionQueuePosition));
+
+        _time.Advance(new GameSessionOptions().EnterTimeout);   // a, b 의 경기가 취소되어 자리가 난다
+
+        Assert.Equal(third.Last<GameAssignedMessage>().SessionId, thirdMate.Last<GameAssignedMessage>().SessionId);
+        Assert.Empty(older.Received.OfType<GameAssignedMessage>());
+        Assert.Equal(1, StateOf(older).SessionQueuePosition);
     }
 
     // 방에 있던 사람이 나가면 자리가 비고 남은 사람에게 알린다. 모두 나가면 방이 사라져 그 Id 로 들어올 수 없다.
@@ -293,6 +328,12 @@ public class MatchmakerTests
         Join(matchmaker, second, MatchMode.Quick);
         Assert.Equal(StateOf(first).RoomId, StateOf(second).RoomId);
         return (first, second);
+    }
+
+    private static void ReadyBoth(Matchmaker matchmaker, FakeClient first, FakeClient second)
+    {
+        matchmaker.SetReady(first, true);
+        matchmaker.SetReady(second, true);
     }
 
     /// <summary>방을 채워 둘 다 준비해 경기를 배정받고, 아무도 경기에 들어가지 않아 입장 시간 초과로 취소되게 한다.</summary>

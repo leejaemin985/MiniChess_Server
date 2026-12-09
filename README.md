@@ -31,7 +31,7 @@
 | `src/MiniChess.Server/Entry/SeatMessages.cs` | 좌석에 들어간 인게임 연결의 메시지 처리(Ping, 명령과 재동기화 요청을 좌석으로) |
 | `src/MiniChess.Server/Matches/Lobby.cs` | 로비 연결 하나의 수명(첫 메시지 검사 뒤): 방에 들어감(복귀 포함) → 준비와 Ping → 퇴장 |
 | `src/MiniChess.Server/Matches/Matchmaker.cs` | 대기방 규칙. 방을 찾거나 만들고, 방 상태를 알리고, 두 사람이 준비하면 세션을 만들어 `GameAssigned` 를 보내고 로비 연결을 닫는다. 경기가 끝나면(`GameHost.SessionEnded`) 복귀를 기다리고 시간이 지나면 자리를 비운다. 방 목록(`ListRooms`)을 만든다. 서버를 끌 때 방에 있던 연결을 닫는다 |
-| `src/MiniChess.Server/Matches/RoomRegistry.cs` | 서버의 대기방 목록. 방 Id, 방에 있는 연결, 배정한 세션으로 찾고, 들어갈 수 있는 방을 오래된 것부터 찾는다. 방 Id 발급 |
+| `src/MiniChess.Server/Matches/RoomRegistry.cs` | 서버의 대기방 목록. 방 Id, 방에 있는 연결, 배정한 세션으로 찾고, 들어갈 수 있는 방을 오래된 것부터 찾는다. 서버 자리 대기열. 방 Id 발급 |
 | `src/MiniChess.Server/Matches/PlayerIds.cs` | PlayerId 계산: 클라이언트의 플레이어 키를 서버 비밀값(켤 때마다 새로 만듦)으로 HMAC. 저장하는 것은 없다 |
 | `src/MiniChess.Server/Matches/Room.cs` | 대기방 하나(방 Id, 자리, 배정한 세션)와 자리(`RoomSeat`: 플레이어, 방 토큰, 준비, 지금 연결) |
 | `src/MiniChess.Server/Matches/LobbyOptions.cs` | 대기방 운영 설정(경기 뒤 복귀 시간, 방 목록 상한) |
@@ -46,7 +46,7 @@
 | `src/MiniChess.Server.Game/MatchRecord.cs` | 재현 기록(시드 + 상태를 바꾼 일의 순서)과 다시 진행(`Replay`) |
 | `src/MiniChess.Server.Game/IGameClient.cs` | 세션이 아는 연결의 모양(보내기, 닫기) |
 | `tests/MiniChess.Server.Game.Tests/` | 인게임 단위 테스트. 가짜 연결(`FakeClient`)과 가짜 시계(`FakeTimeProvider`)로 소켓과 실제 대기 없이 돈다. `GameSessionTests`(세션 하나. 가짜 연결은 받은 상태 갱신의 차이를 클라이언트처럼 적용해 해시로 확인한다), `GameHostTests`(세션 수 제한, 서버 종료, 여러 세션 동시 진행) |
-| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `ClientEntryTests`(연결 수 제한, 첫 메시지 제한 시간, 프록시가 보낸 클라이언트 주소, `/status`, `/rooms` 와 CORS), `LobbyTests`(참가 검사, 닉네임, 대기방 입장과 준비, 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(대기방 → 인게임 연결로 경기 흐름, 상태 갱신의 차이와 재동기화, 재접속, 경기 뒤 방 복귀와 다음 경기, 서버 종료. `TestClient` 는 차이로 온 상태 갱신에 맞춘 스냅샷을 채워 둔다). 소켓 없는 단위 테스트: `ConnectionRegistryTests`(연결 수 제한 규칙), `MatchmakerTests`(대기방 규칙, 준비 풀림, 복귀와 복귀 시간(가짜 시계), 방 목록 순서와 상한, 닉네임 검사, PlayerId), `PlayerConnectionTests`(보내기 큐, 로그의 토큰과 키 가림). 통합 테스트에서 두 사람을 한 방에 넣을 때는 한쪽이 방을 만들고 다른 쪽이 그 Id 로 들어온다(`MatchSteps.EnterOneRoomAsync`. 앞 테스트가 남긴 방과 섞이지 않게). 테스트 서버는 보낸 쪽 주소가 없으므로, 주소가 필요한 테스트는 `ServerFactory.With(remoteAddress:)` 로 정한다 |
+| `tests/MiniChess.Server.Tests/` | 실제 WebSocket 통합 테스트: `ClientEntryTests`(연결 수 제한, 첫 메시지 제한 시간, 프록시가 보낸 클라이언트 주소, `/status`, `/rooms` 와 CORS), `LobbyTests`(참가 검사, 닉네임, 대기방 입장과 준비, 경기 배정, 가득 찬 서버), `GameEntryTests`(토큰 입장), `MatchFlowTests`(대기방 → 인게임 연결로 경기 흐름, 상태 갱신의 차이와 재동기화, 재접속, 경기 뒤 방 복귀와 다음 경기, 서버 종료. `TestClient` 는 차이로 온 상태 갱신에 맞춘 스냅샷을 채워 둔다). 소켓 없는 단위 테스트: `ConnectionRegistryTests`(연결 수 제한 규칙), `MatchmakerTests`(대기방 규칙, 준비 풀림, 복귀와 복귀 시간(가짜 시계), 서버 자리 대기열, 방 목록 순서와 상한, 닉네임 검사, PlayerId), `PlayerConnectionTests`(보내기 큐, 로그의 토큰과 키 가림). 통합 테스트에서 두 사람을 한 방에 넣을 때는 한쪽이 방을 만들고 다른 쪽이 그 Id 로 들어온다(`MatchSteps.EnterOneRoomAsync`. 앞 테스트가 남긴 방과 섞이지 않게). 테스트 서버는 보낸 쪽 주소가 없으므로, 주소가 필요한 테스트는 `ServerFactory.With(remoteAddress:)` 로 정한다 |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 |
 | `StartServer.bat` | 같은 네트워크(LAN)에서 열기. 포트 5055, 주소 `ws://<이 PC IP>:5055/ws` |
 
@@ -89,7 +89,7 @@ WebSocket 접속 → 연결(`PlayerConnection`)로 감쌈 → 연결 목록에 �
 - **나가기**: 방에 있는 연결이 끊기면 그 자리를 비운다(대기방 재접속은 없다). 자리가 모두 빠지면 방과 방 Id 가 사라진다.
 - **방 목록**(`/rooms`, HTTP GET): 로비 연결 없이 `Matchmaker.ListRooms` 의 답(`RoomListResponse`)을 JSON 으로 준다. 방마다 Id, 인원, 자리 수, 경기 중인지, 들어갈 수 있는지(`Room.CanEnter`)만 싣고 닉네임은 싣지 않는다(누구나 본다). 들어갈 수 있는 방이 먼저, 그 안에서는 오래된 방이 먼저이고 `RoomListLimit` 개까지다. 클라이언트는 고른 방에 방 입장(`JoinRoom`)으로 들어온다. 웹 빌드가 다른 주소에서 부르므로 이 경로만 CORS 를 열고(GET, 모든 주소), 캐시하지 않게 한다(`no-store`). 요청 수 제한은 아직 없다. 필요해지면 ASP.NET 의 엔드포인트별 제한(`RequireRateLimiting`)을 이 경로와 접속 지점에 붙인다.
 - **닉네임과 PlayerId**: 계정은 없다. 참가할 때 닉네임을 검사하고(`Nicknames`, 맞지 않으면 `InvalidNickname`), 플레이어 키로 PlayerId 를 정한다(`PlayerIds`). 같은 키면 서버를 다시 켜기 전까지 같은 ID 이고, 키가 없거나 틀리면 이번 참가에만 쓰는 ID 다. 둘은 자리에 남아 세션의 좌석으로 넘어가고(`PlayerProfile`), 세션이 `MatchStarted` 의 `Players` 로 양쪽에 알린다. 방에 돌아올 때는 자리에 남은 플레이어를 그대로 쓴다.
-- **서버가 가득 참**: 세션 수가 `MaxSessions` 에 차서 세션을 만들 수 없으면 준비를 마친 방을 그대로 두고(경고 로그), 다른 세션이 끝날 때 다시 시도한다. 아무도 거절하지 않는다.
+- **서버가 가득 참(서버 자리 대기열)**: 세션 수가 `MaxSessions` 에 차서 세션을 만들 수 없으면 준비를 마친 방을 대기열(`RoomRegistry.SessionQueue`) 맨 뒤에 세우고(경고 로그), 방 상태의 `SessionQueuePosition`(1 이 다음 차례)으로 순번을 알린다. 대기열에 먼저 선 방이 있으면 새로 준비한 방은 세션을 만들어 보지 않고 뒤에 선다(새치기 없음). 다른 세션이 끝나면(`SessionEnded`) 맨 앞부터 세션이 만들어지는 만큼 배정한다. 준비를 풀거나 나가면 대기열에서 빠지고, 순번이 바뀐 방들에 방 상태를 다시 보낸다. 기다리는 시간에 제한은 없고 아무도 거절하지 않는다.
 - **배정 뒤 들어오지 않음**: 한쪽이 인게임 연결을 열지 못하면, 들어온 쪽은 `EnterTimeout` 동안 기다린 뒤 `MatchCancelled` 를 받고 둘 다 방으로 돌아온다.
 - **잠금 순서**: 경기 종료 알림(`SessionEnded`)은 끝나는 세션의 잠금 안에서 온다. 그래서 순서는 세션 → `Matchmaker` → `GameHost` 이고, `Matchmaker` 잠금 안에서는 세션을 부르지 않는다.
 
@@ -142,7 +142,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 | 절:항목 | 기본값 | 뜻 | 코드 |
 |---|---|---|---|
-| `GameHost:MaxSessions` | 100 | 동시에 둘 수 있는 세션 수(입장 대기 포함). 다 차면 준비를 마친 대기방은 다른 경기가 끝날 때까지 기다린다 | `GameHostOptions` |
+| `GameHost:MaxSessions` | 100 | 동시에 둘 수 있는 세션 수(입장 대기 포함). 다 차면 준비를 마친 대기방은 서버 자리 대기열에서 순서대로 기다린다 | `GameHostOptions` |
 | `Lobby:ReturnTimeout` | 30초 | 경기가 끝난 뒤(취소 포함) 대기방으로 돌아와야 하는 시간. 넘으면 돌아오지 않은 자리를 비운다 | `LobbyOptions` |
 | `Lobby:RoomListLimit` | 50 | 방 목록(`/rooms`)에 싣는 방의 최대 수 | `LobbyOptions` |
 | `GameSession:EnterTimeout` | 15초 | 경기를 배정한 뒤 두 사람이 인게임 연결로 다 들어와야 하는 시간. 넘으면 취소한다 | `GameSessionOptions` |
