@@ -14,9 +14,15 @@ public static class UsersDatabase
     /// </summary>
     private static readonly MySqlServerVersion ServerVersion = new(new Version(8, 0));
 
+    /// <summary>
+    /// 마이그레이션 기록 표도 소문자로 둔다. EF 기본 이름(__EFMigrationsHistory)은 Windows 의 MySQL 이 소문자로 바꿔 저장해,
+    /// DB 를 다른 OS 의 MySQL 로 옮기면 기록을 찾지 못하고 마이그레이션을 처음부터 다시 적용하려 한다.
+    /// </summary>
+    public const string MigrationsHistoryTable = "__ef_migrations_history";
+
     public static void Configure(DbContextOptionsBuilder options, string connectionString)
     {
-        options.UseMySql(connectionString, ServerVersion);
+        options.UseMySql(connectionString, ServerVersion, mysql => mysql.MigrationsHistoryTable(MigrationsHistoryTable));
     }
 
     /// <summary>DB 를 최신 마이그레이션까지 올린다(DB 가 없으면 만든다). 이미 최신이면 아무것도 하지 않는다.</summary>
