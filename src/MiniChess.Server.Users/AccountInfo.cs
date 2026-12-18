@@ -1,0 +1,22 @@
+namespace MiniChess.Server.Users;
+
+/// <summary>
+/// 계정의 정보. Id 는 DB 안의 키라 서버 안에서만 쓰고, 클라이언트에는 PlayerId 와 닉네임만 보낸다.
+/// 셋 다 비밀이 아니라 로그에 남겨도 된다.
+/// </summary>
+public sealed record AccountInfo(long Id, string PlayerId, string Nickname)
+{
+    public override string ToString() => $"{Nickname}#{PlayerId}";
+}
+
+/// <summary>새 게스트 계정과 그 게스트 키. 키는 이때 한 번만 알 수 있다(서버는 해시만 둔다). ToString 은 키를 숨긴다.</summary>
+public sealed record GuestSignUp(AccountInfo Account, string GuestKey)
+{
+    public override string ToString() => $"{Account} (guest key)";
+}
+
+/// <summary>로그인으로 받은 접속 토큰과 만료 시각(UTC). ToString 은 토큰을 숨긴다.</summary>
+public sealed record AccessGrant(AccountInfo Account, string AccessToken, DateTime ExpiresAt)
+{
+    public override string ToString() => $"{Account} (access token until {ExpiresAt:u})";
+}

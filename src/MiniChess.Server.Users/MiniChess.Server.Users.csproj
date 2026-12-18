@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    사용자 계층: 계정, 로그인 토큰과 그 저장(MySQL, EF Core). ASP.NET, 로비, 인게임을 모른다.
+    호스트(MiniChess.Server)와 테스트가 이 라이브러리를 참조하고, 이 라이브러리는 Protocol(닉네임 규칙, Id 형식)만 참조한다.
+    EF Core 는 net8.0 에 맞춘 8 버전을 쓴다(그보다 새 버전은 Microsoft.Extensions 를 새 버전으로 끌고 온다).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="MiniChess.Server.Users.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Pomelo.EntityFrameworkCore.MySql" Version="8.0.3" />
+    <!--
+      EF Core 버전을 여기서 정한다(Pomelo 가 요구하는 최소 버전보다 높게). 아래 Design 과 dotnet-ef 도구(.config/dotnet-tools.json)를 같은 버전으로 맞춘다.
+      이 줄이 없으면 참조하는 쪽은 Pomelo 의 최소 버전을 받아 이 라이브러리와 버전이 갈린다.
+    -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="8.0.34" />
+    <!-- 마이그레이션을 만드는 도구(dotnet ef)용. 이 라이브러리를 참조하는 쪽으로는 넘어가지 않는다. -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="8.0.34">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Core\src\MiniChess.Protocol\MiniChess.Protocol.csproj" />
+  </ItemGroup>
+
+</Project>
