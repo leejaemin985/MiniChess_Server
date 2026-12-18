@@ -1,5 +1,5 @@
 # main 에 push 하거나 PR 을 올리면 빌드와 테스트를 돌린다.
-# Core 서브모듈까지 받는다(공개 저장소라 토큰이 필요 없다). 빌드 경고도 실패로 본다(경고 0 개를 유지한다).
+# 사용자 DB 테스트를 위해 MySQL 컨테이너를 띄운다. Core 서브모듈까지 받는다(공개 저장소라 토큰이 필요 없다). 빌드 경고도 실패로 본다(경고 0 개를 유지한다).
 name: CI
 
 on:
@@ -10,6 +10,23 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+
+    # 사용자 DB 테스트(MiniChess.Server.Users.Tests)용 MySQL. 테스트가 실행마다 DB 를 만들고 지우므로 root 로 접속한다.
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pci-root"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    env:
+      ConnectionStrings__Users: Server=127.0.0.1;Port=3306;Database=minichess;User ID=root;Password=ci-root
+
     steps:
       - uses: actions/checkout@v4
         with:
