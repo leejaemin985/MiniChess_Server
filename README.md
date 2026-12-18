@@ -32,7 +32,7 @@
 
 - 확인: `dotnet test MiniChess.Server.sln`(두 테스트 프로젝트). `StartServer.bat` 으로 서버를 켜 둔 동안은 `src/MiniChess.Server/bin` 이 잠기므로, 테스트 프로젝트마다 `-o <저장소 밖 폴더>` 로 빌드하고 돌린다.
 - main 에 push 하거나 PR 을 올리면 GitHub Actions(`.github/workflows/ci.yml`)가 서브모듈까지 받아 빌드와 테스트를 돌리며, 빌드 경고도 실패로 본다.
-- 클라이언트 쪽 짝은 Unity 저장소(`MiniChess_unity`)의 `Assets/Scripts/Client/Network/`(`OnlineMatchClient`, `ServerConnection`, `RoomListClient`)다.
+- 클라이언트 쪽 짝은 Unity 저장소(`MiniChess_unity`)의 `Assets/Scripts/Client/Logic/Network/`(`OnlineMatchClient`, `ServerConnection`, Unity 없이 테스트한다)와 `Assets/Scripts/Client/Network/RoomListClient` 다.
 
 ### 처음 읽는 순서
 1. `Program.cs`: 끝점, 설정 등록, 서버 종료 순서.
