@@ -2,6 +2,7 @@
 
 미니체스 온라인 대전 서버다. ASP.NET Core(net8.0) WebSocket 으로 클라이언트를 받아 로비의 두 자리 대기방에 넣고, 방의 두 사람이 모두 준비하면 인게임 세션을 배정한다. 클라이언트는 배정받은 세션에 인게임 연결로 따로 들어가 경기를 하고, 끝나면 같은 대기방으로 돌아온다.
 경기 규칙과 메시지 형식은 직접 갖지 않고 `Core/` 서브모듈(`MiniChess_Core`)의 `MiniChess.Core` 와 `MiniChess.Protocol` 을 쓴다.
+계정과 로그인은 MySQL 사용자 DB 에 둔다(4장 "사용자 DB"). 서버는 이 DB 없이는 시작하지 않는다.
 
 이 문서는 코드를 처음 읽는 사람(AI 포함)이 어디를 보면 되는지 빠르게 찾게 하는 지도다. 흐름의 뼈대와 볼 곳만 적는다.
 세부 규칙은 각 타입의 요약 주석과 테스트가 기준이다. 문서와 코드가 다르면 코드가 맞고, 이 문서를 고친다.
@@ -9,29 +10,32 @@
 
 ## 1. 저장소 구성
 
-서버는 세 계층이고, 계층마다 폴더가 따로 있다. 의존은 위에서 아래 한 방향이다.
+서버는 세 계층과 그 옆의 사용자 계층이고, 계층마다 폴더가 따로 있다. 의존은 위에서 아래 한 방향이다. 사용자 계층은 호스트(진입)가 쓰고, 로비와 인게임을 모른다.
 
 | 계층 | 하는 일 | 위치 |
 |---|---|---|
 | 진입 | 접속을 받아 연결 수를 제한하고 첫 메시지를 검사(버전, 설정 지문)한 뒤, 연결마다 로비나 인게임의 메시지 루프를 돈다 | `src/MiniChess.Server/` 의 `Program.cs`, `Entry/`, `Connections/` |
 | 로비 | 대기방(빠른 입장, 방 만들기, 방 Id 로 입장, 경기 뒤 복귀)과 준비. 두 사람이 준비하면 인게임 세션을 만들어 배정한다 | `src/MiniChess.Server/Lobby/` |
 | 인게임 | 경기 세션. 좌석 토큰으로 들어온 연결만 받아 경기를 진행한다. 로비와 ASP.NET 을 모른다 | `src/MiniChess.Server.Game/`(별도 라이브러리) |
+| 사용자 | 계정, 게스트 로그인, 접속 토큰과 그 저장(MySQL, EF Core). ASP.NET, 로비, 인게임을 모른다 | `src/MiniChess.Server.Users/`(별도 라이브러리) |
 
 ### 폴더 지도
 
 | 폴더 | 책임 | 먼저 볼 타입 |
 |---|---|---|
-| `src/MiniChess.Server/` | 진입점과 운영 설정. 끝점(`/ws`, `/game`, `/rooms`, `/status`), 프록시가 보낸 클라이언트 주소, 콘솔과 파일 로그, 서버 종료 순서 | `Program.cs`, `appsettings.json`, `ServerOptions`, `LogOptions` |
+| `src/MiniChess.Server/` | 진입점과 운영 설정. 끝점(`/ws`, `/game`, `/rooms`, `/status`), 프록시가 보낸 클라이언트 주소, 콘솔과 파일 로그, 사용자 DB 연결과 시작 때의 마이그레이션, 서버 종료 순서 | `Program.cs`, `appsettings.json`, `ServerOptions`, `LogOptions`, `UsersMigration` |
 | `src/MiniChess.Server/Entry/` | 연결 하나의 입구와 수명. 연결 목록(연결 수 제한), 첫 메시지 검사, 로비 연결과 인게임 연결의 메시지 루프 | `ClientEntry`, `EntryCheck`, `ConnectionRegistry`, `LobbyEntry`, `GameEntry`, `SeatMessages` |
 | `src/MiniChess.Server/Connections/` | WebSocket 연결 하나: 받기(무응답 제한), 보내기 큐, Debug 로그의 비밀 값 가림. 대기방과 세션에는 `IGameClient` 로 넘어간다 | `PlayerConnection` |
 | `src/MiniChess.Server/Lobby/` | 대기방 규칙, 방 목록과 서버 자리 대기열, PlayerId 계산 | `Matchmaker`, `RoomRegistry`, `Room`(`RoomSeat`), `PlayerIds`, `LobbyOptions` |
 | `src/MiniChess.Server.Game/` | 세션 목록과 세션 하나(입장, 명령, 시간 초과, 끊김과 재접속, 무효 처리), 재현 기록, 좌석 토큰 | `GameHost`, `GameSession`, `GameSeat`(`EnterResult`, `GameSessionTicket`), `MatchRecord`, `SessionToken`, `IGameClient`, `GameSessionOptions` |
-| `tests/` | 두 테스트 프로젝트. 아래 6장 "테스트 지도" | |
+| `src/MiniChess.Server.Users/` | 계정 만들기, 게스트 로그인, 접속 토큰으로 계정 찾기, 닉네임 바꾸기. DB 표(`UsersDbContext`)와 마이그레이션(`Migrations/`, 도구가 만든 파일) | `AccountService`, `UsersDbContext`, `UsersDatabase`, `AccountInfo`, `Secrets`, `UsersOptions` |
+| `tests/` | 세 테스트 프로젝트. 아래 6장 "테스트 지도" | |
+| `.config/dotnet-tools.json` | 마이그레이션 도구(`dotnet ef`). `dotnet tool restore` 로 받는다 | |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 | |
 | `StartServer.bat` | 같은 네트워크(LAN)에서 열기. 포트 5055, 주소 `ws://<이 PC IP>:5055/ws` | |
 
-- 확인: `dotnet test MiniChess.Server.sln`(두 테스트 프로젝트). `StartServer.bat` 으로 서버를 켜 둔 동안은 `src/MiniChess.Server/bin` 이 잠기므로, 테스트 프로젝트마다 `-o <저장소 밖 폴더>` 로 빌드하고 돌린다.
-- main 에 push 하거나 PR 을 올리면 GitHub Actions(`.github/workflows/ci.yml`)가 서브모듈까지 받아 빌드와 테스트를 돌리며, 빌드 경고도 실패로 본다.
+- 확인: `dotnet test MiniChess.Server.sln`(세 테스트 프로젝트). 사용자 DB 테스트는 MySQL 이 있어야 돈다(4장 "사용자 DB"). `StartServer.bat` 으로 서버를 켜 둔 동안은 `src/MiniChess.Server/bin` 이 잠기므로, 테스트 프로젝트마다 `-o <저장소 밖 폴더>` 로 빌드하고 돌린다.
+- main 에 push 하거나 PR 을 올리면 GitHub Actions(`.github/workflows/ci.yml`)가 서브모듈까지 받고 MySQL 컨테이너를 띄워 빌드와 테스트를 돌리며, 빌드 경고도 실패로 본다.
 - 클라이언트 쪽 짝은 Unity 저장소(`MiniChess_unity`)의 `Assets/Scripts/Client/Logic/Network/`(`OnlineMatchClient`, `ServerConnection`, Unity 없이 테스트한다)와 `Assets/Scripts/Client/Network/RoomListClient` 다.
 
 ### 처음 읽는 순서
@@ -39,12 +43,14 @@
 2. `Entry/ClientEntry` → `EntryCheck` → `LobbyEntry` 와 `GameEntry`: 연결 하나가 어디로 가는지.
 3. `Lobby/Matchmaker`: 대기방 규칙이 요약 주석에 모여 있다. `Room`, `RoomRegistry` 는 그 자료다.
 4. `MiniChess.Server.Game/GameHost` → `GameSession`: 경기 진행 규칙이 `GameSession` 요약 주석에 모여 있다.
-5. 테스트로 흐름 보기: `MatchFlowTests`(WebSocket 으로 대기방부터 경기와 복귀까지), `MatchmakerTests`, `GameSessionTests`.
+5. `MiniChess.Server.Users/AccountService` → `UsersDbContext`: 계정과 로그인 규칙은 `AccountService`, 표의 모양은 `UsersDbContext` 요약 주석에 있다.
+6. 테스트로 흐름 보기: `MatchFlowTests`(WebSocket 으로 대기방부터 경기와 복귀까지), `MatchmakerTests`, `GameSessionTests`.
 
 ### 이름이 헷갈리는 것
 - **경기, 세션, 방**: 경기는 Core 의 `GameController` 하나다. 세션(`GameSession`)은 서버에서 경기 하나를 돌리는 단위(좌석, 시간 제한, 재현 기록)이고 세션 Id 로 찾는다. 방(`Room`)은 로비의 두 자리 대기방이고, 경기가 끝나면 같은 방으로 돌아와 다음 경기를 한다.
 - **자리와 좌석**: 자리(`RoomSeat`)는 대기방의 자리, 좌석(`GameSession` 안의 `Seat`, 밖으로는 `GameSeat`)은 세션의 팀 자리다. 방의 첫 자리가 Player1 좌석이 된다.
-- **토큰과 키**: 좌석 토큰(메시지 필드와 서버 타입 이름이 `SessionToken`), 방 토큰(`RoomToken`, 같은 `SessionToken` 타입), 플레이어 키(`PlayerKey`, 클라이언트가 만든 비밀. PlayerId 계산에만 쓴다). 셋 다 비밀이다(2장 3). 세션 Id, 방 Id, PlayerId, 닉네임은 공개 값이다.
+- **토큰과 키**: 좌석 토큰(메시지 필드와 서버 타입 이름이 `SessionToken`), 방 토큰(`RoomToken`, 같은 `SessionToken` 타입), 플레이어 키(`PlayerKey`, 클라이언트가 만든 비밀. PlayerId 계산에만 쓴다), 게스트 키(계정에 로그인하는 오래 쓰는 비밀), 접속 토큰(로그인으로 받는 만료 있는 비밀). 모두 비밀이다(2장 3). 세션 Id, 방 Id, PlayerId, 닉네임은 공개 값이다.
+- **계정 Id 와 PlayerId**: 계정 Id(`AccountInfo.Id`)는 DB 안의 키라 서버 안에서만 쓴다. 클라이언트와 로그에는 PlayerId 와 닉네임을 쓴다.
 - **`Match` 가 붙은 이름**: 프로토콜에서 온 이름이라 계층과 상관없다. `JoinMatch`, `MatchMode` 는 로비 참가이고, `MatchStarted`, `MatchCancelled`, `MatchAborted`, `MatchRecord` 는 인게임이다.
 - **목록 셋**: `ConnectionRegistry`(열린 연결, 진입), `RoomRegistry`(대기방, 로비. `Matchmaker` 가 가진다), `GameHost`(세션, 인게임).
 - **Entry 와 Enter**: `ClientEntry` 는 모든 연결의 입구이고, `LobbyEntry` 와 `GameEntry` 는 로비 연결과 인게임 연결 하나의 수명이다. `EnterGame` 은 인게임 입장 메시지, `GameHost.Enter` 는 토큰으로 좌석에 앉히는 일이다.
@@ -54,13 +60,14 @@
 
 1. **경기 상태는 `GameSession` 만 바꾸고, 세션 잠금 안에서 한 번에 하나씩 바꾼다.** 입장, 명령, 시간 초과, 끊김이 동시에 와도 차례로 처리된다. 잠금 안에서는 네트워크를 기다리지 않는다(`IGameClient.Send` 는 큐에 넣기만 한다). 잠금 전체는 3장.
 2. **인게임(`MiniChess.Server.Game`)은 로비와 호스트를 모른다.** 이 라이브러리는 Core 만 참조한다. 연결은 `IGameClient`, 시간은 `TimeProvider` 로만 다룬다. 밖에서는 `GameHost` 와 `GameSeat` 으로만 세션을 다룬다.
-3. **좌석에는 토큰으로만 들어간다.** 토큰을 가진 연결이 그 좌석(팀)의 주인이다. 토큰은 배정받은 사람에게만 보낸다(`GameAssigned`). 방 토큰도 그 자리의 사람에게만 보낸다(`RoomState`). 좌석 토큰, 방 토큰, 플레이어 키 값은 로그에 남기지 않는다(`SessionToken`, `GameSessionTicket` 의 `ToString` 은 값을 숨기고, 연결의 메시지 본문 Debug 로그도 이 값들을 가린다).
+3. **좌석에는 토큰으로만 들어간다.** 토큰을 가진 연결이 그 좌석(팀)의 주인이다. 토큰은 배정받은 사람에게만 보낸다(`GameAssigned`). 방 토큰도 그 자리의 사람에게만 보낸다(`RoomState`). 좌석 토큰, 방 토큰, 플레이어 키, 게스트 키, 접속 토큰 값은 로그에 남기지 않는다(`SessionToken`, `GameSessionTicket`, `GuestSignUp`, `AccessGrant` 의 `ToString` 은 값을 숨기고, 연결의 메시지 본문 Debug 로그도 이 값들을 가린다). 게스트 키와 접속 토큰은 DB 에도 해시로만 둔다(`Secrets`).
 4. **코어 예외는 경기 무효로 바꾼다.** 경기를 바꾸는 코어 호출은 `Guard` 안에서, 시점(스냅샷, 이벤트) 만들기는 `SendViews` 안에서 한다. 새 진입점을 만들어도 이 둘을 거치게 한다. 무효 처리하면 로그에 재현 기록이 남는다(5장).
 5. **경기를 바꾸는 일은 모두 `MatchRecord.Run` 경로로 실행하고 재현 기록에 넣는다.** 서버가 시간 초과로 대신 하는 일(턴 종료, 무작위 배치)도 그 팀의 명령으로 낸다. 그래서 `Replay` 가 서버와 같은 경기를 만든다.
 6. **각 연결에는 자기 팀 시점만 보낸다.** 스냅샷은 `GetSnapshot(team)`, 이벤트는 `GetVisibleEvents(team, events)` 로 만든다. 무엇을 숨기는지는 Core(`GameVisibility`, `GameProjection`)가 정한다. 상태 갱신의 차이도 그 팀 시점의 스냅샷끼리 잰다(좌석마다 `SnapshotSender`).
 7. **경기 시드는 클라이언트에 보내지 않는다.** 무작위 배치 난수도 경기 시드와 따로 만든다(배치 결과로 시드를 좁히지 못하게).
 8. **참가와 입장은 버전과 설정이 같을 때만 받는다.** `JoinMatchMessage` 와 `EnterGameMessage` 의 `ProtocolVersion` 과 `ConfigHash` 가 서버와 다르면(`EntryCheck`), 또는 없거나 들어갈 수 없는 방, 없는 세션, 맞지 않는 토큰이면 연결 오류 코드를 보내고 닫는다. 자세한 이유는 서버 로그에만 남긴다.
 9. **대기방은 `Matchmaker` 잠금 안에서만 바꾼다.** 자리, 자리의 연결, 배정한 세션은 `RoomRegistry` 를 거쳐 바꾼다(찾기 목록을 같이 고친다). 방이 바뀌면 방에 있는 사람에게 방 상태를 보낸다.
+10. **사용자 계층(`MiniChess.Server.Users`)은 로비, 인게임, ASP.NET 을 모른다.** 이 라이브러리는 Protocol 만 참조한다. DB 는 이 라이브러리만 다루고, 밖에는 `AccountService` 와 `AccountInfo` 같은 결과만 내보낸다(EF 의 표 타입은 `internal`).
 
 ## 3. 동시성과 잠금
 
@@ -75,7 +82,8 @@
 
 - **순서**: 세션 → `Matchmaker` → `GameHost`. 경기 종료 알림(`GameHost.SessionEnded`)이 끝나는 세션의 잠금 안에서 오고, `Matchmaker` 는 잠금 안에서 `GameHost.TryCreate` 를 부르기 때문이다. 그래서 `Matchmaker` 잠금 안에서는 세션을 부르지 않는다. `ConnectionRegistry` 는 잠금 안에서 다른 잠금을 잡지 않는다.
 - **들어오는 곳**: 연결마다 메시지 루프 하나(`LobbyEntry`, `GameEntry`. 한 연결의 메시지는 차례로 처리된다), 타이머(세션의 입장, 턴, 재접속 시간과 대기방의 복귀 시간), 연결마다 보내기 루프(`PlayerConnection`, 잠그는 것 없음), HTTP 요청(`/rooms`, `/status`), 서버 종료(`ApplicationStopping`).
-- **잠금 안에서 하지 않는 것**: 네트워크 기다리기(보내기는 큐에 넣기만 한다), 다른 세션 부르기.
+- **잠금 안에서 하지 않는 것**: 네트워크 기다리기(보내기는 큐에 넣기만 한다), DB 부르기(`AccountService`), 다른 세션 부르기. DB 가 필요한 일은 잠금에 들어가기 전에 끝내 두거나, 잠금 밖에서 처리한다.
+- **사용자 DB**: `AccountService` 는 호출마다 DB 컨텍스트를 새로 만들어 잠금 없이 여러 스레드에서 부른다. 같은 계정을 동시에 바꾸는 일의 순서는 DB 가 정한다.
 - **늦게 온 타이머**: 타이머가 잠금을 기다리는 사이에 상황이 바뀌었을 수 있다. 처리 전에 그 일이 아직 유효한지 본다(턴 번호, 재접속 차례, 방이 아직 목록에 있는지).
 - **시간**: 모든 시간은 `TimeProvider` 로 잰다. 단위 테스트는 `FakeTimeProvider.Advance` 로 시간을 넘긴다.
 
@@ -141,6 +149,19 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 새 거절 사유는 맞는 코드를 골라 보낸다. 맞는 코드가 없으면 Core 에 추가하고(프로토콜 버전을 올린다) Unity 의 클라이언트에 문구를 넣는다.
 
+### 사용자 DB (MySQL)
+계정, 로그인 수단(게스트 키의 해시), 접속 토큰의 해시를 둔다. 표의 모양은 `UsersDbContext` 요약 주석, 계정과 로그인 규칙은 `AccountService` 요약 주석이 기준이다.
+- **연결 문자열**: `ConnectionStrings:Users`. 비밀이라 `appsettings.json` 과 저장소에 두지 않는다. 개발 PC 는 서버 프로젝트의 user-secrets(`dotnet user-secrets set "ConnectionStrings:Users" "Server=localhost;Port=3306;Database=minichess;User ID=...;Password=..." --project src/MiniChess.Server`, Development 환경에서만 읽힌다. `StartServer.bat` 은 Development 다), 운영은 환경 변수 `ConnectionStrings__Users` 에 넣는다.
+- **시작할 때**: `UsersMigration` 이 웹 서버가 열리기 전에 DB 를 최신 마이그레이션까지 올린다(DB 가 없으면 만든다). 연결 문자열이 없거나 연결하지 못하면 서버가 시작하지 않는다.
+- **새 개발 PC**: MySQL(8.0 이상)에 DB 와 전용 계정을 만들고(아래), 위 user-secrets 를 넣는다. 테스트는 실행마다 `minichess_test_` 로 시작하는 DB 를 만들고 지우므로 그 이름에도 권한을 준다.
+  ```sql
+  CREATE DATABASE IF NOT EXISTS minichess CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+  CREATE USER IF NOT EXISTS 'minichess'@'localhost' IDENTIFIED BY '<비밀번호>';
+  GRANT ALL PRIVILEGES ON `minichess`.* TO 'minichess'@'localhost';
+  GRANT ALL PRIVILEGES ON `minichess\_test\_%`.* TO 'minichess'@'localhost';
+  ```
+- **테스트**: `MiniChess.Server.Users.Tests` 는 서버와 같은 연결 문자열(user-secrets 나 환경 변수)을 읽어 DB 이름만 바꿔 쓴다. 연결 문자열이 없으면 무엇을 넣어야 하는지 알리며 실패한다(건너뛰지 않는다). 서버 테스트(`MiniChess.Server.Tests`)는 DB 를 쓰지 않는다(`ServerFactory` 가 `UsersMigration` 을 뺀다).
+
 ### 운영 설정 (`appsettings.json` 의 `MiniChess` 절)
 서버 관리자가 바꾸는 값이다. 지금 값과 한 줄 설명은 `appsettings.json` 에 있다. 바꾼 뒤 서버를 다시 켠다. 명령줄(`--MiniChess:GameHost:MaxSessions=200`)이나 환경 변수(`MiniChess__GameHost__MaxSessions=200`)로도 덮어쓸 수 있다.
 파일에 없는 항목은 설정 클래스의 기본값을 쓰고, 없는 이름(오타)이 있으면 서버가 시작하지 않고 오류를 낸다. 시간은 `"시:분:초"` 형식이다.
@@ -157,6 +178,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `Server:MaxConnections` | 전체 연결 수 상한(로비와 인게임 연결 모두) | `ServerOptions` |
 | `Server:MaxConnectionsPerAddress` | 주소(IP)별 연결 수 상한 | `ServerOptions` |
 | `Server:TrustedProxies` | 믿을 리버스 프록시(위 "리버스 프록시 뒤에 배포할 때"). 형식이 틀리면 서버가 시작하지 않는다 | `ServerOptions` |
+| `Users:AccessTokenLifetime` | 접속 토큰을 쓸 수 있는 시간. 지나면 클라이언트가 게스트 키로 다시 로그인한다 | `UsersOptions` |
 | `Log:Folder` | 로그 파일 폴더(하루 한 파일). 비우면 파일 로그를 쓰지 않는다 | `LogOptions` |
 | `Log:RetainedFiles` | 남겨 둘 로그 파일 수 | `LogOptions` |
 
@@ -189,6 +211,13 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `GameHostTests` | 세션 수 제한, 서버 종료, 여러 세션이 동시에 도는 경우 |
 | `MatchRecordTests` | 재현 기록을 다시 진행하면 같은 경기가 되는지 |
 | `SessionTokenTests` | 좌석 토큰(짐작할 수 없음, 자기 값만 맞음, 로그에 값이 드러나지 않음) |
+
+`tests/MiniChess.Server.Users.Tests/`: 사용자 계층 테스트. 실제 MySQL 에 돈다(4장 "사용자 DB"). `Support/TestDatabase` 가 실행마다 새 DB 를 만들어 마이그레이션을 적용하고(마이그레이션도 같이 시험한다) 끝나면 지운다. 시간은 `FakeTimeProvider` 로 넘긴다.
+
+| 파일 | 보는 것 |
+|---|---|
+| `AccountServiceTests` | 게스트 계정 만들기, 게스트 키로 로그인, 접속 토큰으로 찾기와 만료, 만료된 토큰 지우기, 닉네임 규칙과 바꾸기, 비밀 값은 해시로만 저장 |
+| `MigrationTests` | 모델을 바꾸고 마이그레이션을 만들지 않았는지(DB 없이 돈다) |
 
 `tests/MiniChess.Server.Tests/`: 서버 프로젝트의 테스트.
 
@@ -227,8 +256,14 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 - `GameSessionTests` 에 단위 테스트를 넣는다. 시간은 `FakeTimeProvider.Advance` 로 넘긴다.
 - 클라이언트가 받는 메시지나 그 순서를 바꾸면 Unity 저장소의 `OnlineMatchClient` 도 같이 본다(특히 연결이 닫히는 순간: 클라이언트는 닫히기 전에 받은 상태와 오류로 안내를 정한다). WebSocket 흐름은 `MatchFlowTests` 에서 확인한다.
 
+### DB 스키마 변경
+1. `MiniChess.Server.Users` 의 표 타입과 `UsersDbContext.OnModelCreating` 을 고친다. 표와 열 이름은 소문자와 밑줄(열 이름은 `OnModelCreating` 이 자동으로 바꾼다), 정확히 비교할 값은 `ascii_bin` 으로 둔다.
+2. 저장소 루트에서 `dotnet tool restore` 뒤 `dotnet ef migrations add <바꾼 내용 이름> --project src/MiniChess.Server.Users --output-dir Migrations` 로 마이그레이션을 만들고, 만들어진 `Up`/`Down` 을 읽어 본다. 이미 커밋한 마이그레이션은 고치지 않고 새 마이그레이션을 더한다.
+3. `MiniChess.Server.Users.Tests` 를 돌린다(`MigrationTests` 가 빠진 마이그레이션을, `TestDatabase` 가 적용 실패를 잡는다). 서버는 다음에 켤 때 마이그레이션을 적용한다.
+- EF Core 버전은 `MiniChess.Server.Users.csproj` 의 `Microsoft.EntityFrameworkCore.Relational`, `Design` 과 `.config/dotnet-tools.json` 의 `dotnet-ef` 를 같은 버전으로 올린다.
+
 ### 운영 설정 추가
-1. 그 값을 쓰는 설정 클래스(`GameHostOptions`, `GameSessionOptions`, `LobbyOptions`, `ServerOptions`, `LogOptions`)에 속성과 기본값을 넣는다. 새 클래스면 `Program.cs` 에서 `Settings<T>(services, "절 이름")` 으로 등록한다.
+1. 그 값을 쓰는 설정 클래스(`GameHostOptions`, `GameSessionOptions`, `LobbyOptions`, `ServerOptions`, `LogOptions`, `UsersOptions`)에 속성과 기본값을 넣는다. 새 클래스면 `Program.cs` 에서 `Settings<T>(services, "절 이름")` 으로 등록한다.
 2. `appsettings.json` 의 `MiniChess` 절에 같은 이름으로 넣고 한 줄 설명을 단다. 기본값과 같은 값으로 둔다.
 3. 4장 "운영 설정" 표에 넣는다. 클라이언트와 맞아야 하는 값(프로토콜, 규칙)은 운영 설정에 두지 않는다.
 
@@ -236,7 +271,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 - 폴더를 추가, 삭제, 이름 변경했거나 폴더의 책임이나 먼저 볼 타입이 바뀌었을 때(1장)
 - 2장의 규칙, 3장의 잠금(잠금 추가, 순서)이 바뀌었을 때
-- 흐름의 뼈대, 서버 종료 처리, 실패와 오류를 보내는 곳, 운영 설정 항목, 클라이언트와 맞아야 하는 값의 위치가 바뀌었을 때(4장)
+- 흐름의 뼈대, 서버 종료 처리, 실패와 오류를 보내는 곳, 운영 설정 항목, 사용자 DB 의 연결과 준비 방법, 클라이언트와 맞아야 하는 값의 위치가 바뀌었을 때(4장)
 - 로그 형식이나 재현 방법이 바뀌었을 때(5장)
 - 테스트 파일을 추가, 삭제, 이름 변경했을 때(6장)
 
@@ -250,3 +285,4 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 - 코드 주석에서 이 문서를 가리킬 때는 장 번호가 아니라 절 이름을 쓴다(예: README "운영 설정"). 장 번호는 문서를 고치면 바뀐다.
 - 동작을 바꾸면 그 동작을 설명하는 주석도 같이 고친다. 다른 파일(요약 주석, 호출하는 쪽, 테스트 설명, 이 문서)에 있는 설명도 찾아서 고친다.
 - 출처와 확정 표기, 프로토콜 버전 번호, 잰 값(ms, KB, MB), README 장 번호는 `CommentRuleTests` 가 검사한다. 나머지 규칙은 검사하지 않는다.
+- `Migrations/` 는 도구가 만든 파일이라 주석을 고치지 않는다(`CommentRuleTests` 는 검사한다).
