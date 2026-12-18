@@ -152,7 +152,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 ### 사용자 DB (MySQL)
 계정, 로그인 수단(게스트 키의 해시), 접속 토큰의 해시를 둔다. 표의 모양은 `UsersDbContext` 요약 주석, 계정과 로그인 규칙은 `AccountService` 요약 주석이 기준이다.
 - **연결 문자열**: `ConnectionStrings:Users`. 비밀이라 `appsettings.json` 과 저장소에 두지 않는다. 개발 PC 는 서버 프로젝트의 user-secrets(`dotnet user-secrets set "ConnectionStrings:Users" "Server=localhost;Port=3306;Database=minichess;User ID=...;Password=..." --project src/MiniChess.Server`, Development 환경에서만 읽힌다. `StartServer.bat` 은 Development 다), 운영은 환경 변수 `ConnectionStrings__Users` 에 넣는다.
-- **시작할 때**: `UsersMigration` 이 웹 서버가 열리기 전에 DB 를 최신 마이그레이션까지 올린다(DB 가 없으면 만든다). 연결 문자열이 없거나 연결하지 못하면 서버가 시작하지 않는다.
+- **시작할 때**: `UsersMigration` 이 웹 서버가 열리기 전에 DB 를 최신 마이그레이션까지 올린다(DB 가 없으면 만든다). 연결 문자열이 없거나 연결하지 못하면 서버가 시작하지 않는다. `StartServer.bat` 은 서버를 켜기 전에 MySQL 의 Windows 서비스(파일 안의 `MYSQL_SERVICE`)가 도는지 보고, 꺼져 있으면 켠다(관리자 권한이 필요하다).
 - **새 개발 PC**: MySQL(8.0 이상)에 DB 와 전용 계정을 만들고(아래), 위 user-secrets 를 넣는다. 테스트는 실행마다 `minichess_test_` 로 시작하는 DB 를 만들고 지우므로 그 이름에도 권한을 준다.
   ```sql
   CREATE DATABASE IF NOT EXISTS minichess CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
