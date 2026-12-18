@@ -4,6 +4,7 @@
     <ProjectReference Include="..\..\Core\src\MiniChess.Core\MiniChess.Core.csproj" />
     <ProjectReference Include="..\..\Core\src\MiniChess.Protocol\MiniChess.Protocol.csproj" />
     <ProjectReference Include="..\MiniChess.Server.Game\MiniChess.Server.Game.csproj" />
+    <ProjectReference Include="..\MiniChess.Server.Users\MiniChess.Server.Users.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -16,6 +17,7 @@
     <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <UserSecretsId>29d3b2e1-6fe2-4fe0-a79a-ae69d41c16b4</UserSecretsId>
   </PropertyGroup>
 
 </Project>

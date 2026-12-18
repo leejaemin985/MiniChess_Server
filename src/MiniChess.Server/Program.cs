@@ -8,6 +8,7 @@ using MiniChess.Server;
 using MiniChess.Server.Entry;
 using MiniChess.Server.Game;
 using MiniChess.Server.Lobby;
+using MiniChess.Server.Users;
 using Serilog;
 using Serilog.Extensions.Logging;
 
@@ -29,6 +30,12 @@ builder.Services.AddSingleton(services => Settings<GameHostOptions>(services, "G
 builder.Services.AddSingleton(services => Settings<GameSessionOptions>(services, "GameSession"));
 builder.Services.AddSingleton(services => Settings<LobbyOptions>(services, "Lobby"));
 builder.Services.AddSingleton(services => Settings<LogOptions>(services, "Log"));
+builder.Services.AddSingleton(services => Settings<UsersOptions>(services, "Users"));
+
+// 사용자 DB(MySQL). 연결 문자열은 비밀이라 ConnectionStrings:Users 에 둔다(개발 PC 는 user-secrets, 운영은 환경 변수. README "사용자 DB").
+// 서버가 접속을 받기 전에 스키마를 최신으로 올리고(UsersMigration), DB 에 연결하지 못하면 시작하지 않는다.
+builder.Services.AddDbContextFactory<UsersDbContext>((services, options) => UsersDatabase.Configure(options, UsersConnectionString(services)));
+builder.Services.AddHostedService<UsersMigration>();
 
 // 리버스 프록시 뒤에서는 프록시가 보낸 X-Forwarded-For 의 주소를 클라이언트 주소로 쓴다(주소별 연결 제한, /status).
 // 같은 PC 의 프록시(루프백)는 기본으로 믿고, 다른 PC 의 프록시는 Server:TrustedProxies 에 넣는다. 믿지 않는 곳에서 온 이 헤더는 무시한다(주소를 속이지 못하게).
@@ -150,6 +157,15 @@ static ILoggerProvider FileLog(LogOptions options)
             outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} {Level:u3} {SourceContext}: {Message:lj}{NewLine}{Exception}"))
         .CreateLogger();
     return new SerilogLoggerProvider(logger, dispose: true);
+}
+
+// 사용자 DB 연결 문자열(ConnectionStrings:Users). 없으면 어디에 넣는지 알려 주고 멈춘다.
+static string UsersConnectionString(IServiceProvider services)
+{
+    string? connectionString = services.GetRequiredService<IConfiguration>().GetConnectionString("Users");
+    if (string.IsNullOrWhiteSpace(connectionString))
+        throw new InvalidOperationException("사용자 DB 연결 문자열 ConnectionStrings:Users 가 없다. 개발 PC 는 user-secrets, 운영은 환경 변수 ConnectionStrings__Users 에 넣는다(README \"사용자 DB\")");
+    return connectionString;
 }
 
 // appsettings 의 "MiniChess:{section}" 절을 설정 객체에 읽어 넣는다. 오타 난 항목은 무시하지 않고 오류로 알린다.
