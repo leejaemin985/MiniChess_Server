@@ -22,6 +22,8 @@ builder.Logging.AddSimpleConsole(options =>
     options.TimestampFormat = "HH:mm:ss.fff ";
 });
 builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+// DB 에 보낸 SQL 문장 하나하나는 남기지 않는다(실패는 경고 이상으로 남는다). 마이그레이션 적용 로그는 남긴다.
+builder.Logging.AddFilter("Microsoft.EntityFrameworkCore.Database.Command", LogLevel.Warning);
 builder.Services.AddSingleton<ILoggerProvider>(services => FileLog(services.GetRequiredService<LogOptions>()));
 
 // 서버 운영 설정(동시 세션 수, 입장/재접속 시간 등)은 appsettings.json 의 "MiniChess" 절에서 읽는다. 없는 항목은 코드의 기본값을 쓴다.
