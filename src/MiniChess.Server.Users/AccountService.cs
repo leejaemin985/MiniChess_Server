@@ -6,15 +6,16 @@ using MySqlConnector;
 namespace MiniChess.Server.Users;
 
 /// <summary>
-/// 계정과 로그인. 게스트 계정은 이렇게 쓴다:
-///   - 처음: CreateGuestAsync 로 계정을 만들고 게스트 키를 받는다. 클라이언트가 키를 간직한다(잃으면 계정에 다시 들어갈 수 없다).
-///   - 로그인: LogInGuestAsync 에 게스트 키를 내면 접속 토큰을 준다(UsersOptions.AccessTokenLifetime 동안 쓴다).
+/// 계정과 로그인(IAccounts 의 DB 구현). 게스트 계정은 이렇게 쓴다:
+///   - 처음: CreateGuestAsync 로 계정을 만들면 게스트 키와 접속 토큰을 받는다. 클라이언트가 키를 간직한다(잃으면 계정에 다시 들어갈 수 없다).
+///   - 로그인: LogInGuestAsync 에 게스트 키를 내면 새 접속 토큰을 준다(UsersOptions.AccessTokenLifetime 동안 쓴다).
 ///   - 그 뒤: 서버는 접속 토큰으로 계정을 찾는다(FindByAccessTokenAsync).
 /// 게스트 키와 접속 토큰은 해시로만 저장하고(Secrets), 값은 로그에 남기지 않는다.
 /// 닉네임은 Nicknames 규칙을 따른다. 부르는 쪽이 먼저 검사하고(규칙에 맞지 않으면 ArgumentException), 다른 계정과 겹쳐도 된다.
+/// 로그인 수단(AuthIdentity)은 계정과 따로 두므로, 다른 수단(아이디/비밀번호, 소셜)은 같은 계정에 수단을 더하는 메서드로 붙인다.
 /// 호출마다 DB 컨텍스트를 새로 만들므로 여러 스레드에서 동시에 불러도 된다.
 /// </summary>
-public sealed class AccountService
+public sealed class AccountService : IAccounts
 {
     /// <summary>게스트 로그인 수단의 AuthIdentity.Provider.</summary>
     internal const string GuestProvider = "guest";
@@ -35,7 +36,7 @@ public sealed class AccountService
 
     private DateTime Now => _time.GetUtcNow().UtcDateTime;
 
-    /// <summary>게스트 계정을 만든다. nickname 은 Nicknames.Normalize 한 값이어야 한다.</summary>
+    /// <summary>게스트 계정을 만들고 로그인까지 한다(계정, 게스트 키, 첫 접속 토큰을 한 번에 저장한다). nickname 은 Nicknames.Normalize 한 값이어야 한다.</summary>
     public async Task<GuestSignUp> CreateGuestAsync(string nickname, CancellationToken cancellation = default)
     {
         RequireValidNickname(nickname);
@@ -43,15 +44,17 @@ public sealed class AccountService
         {
             DateTime now = Now;
             string guestKey = Secrets.New();
-            var account = new Account { PlayerId = NewPlayerId(), Nickname = nickname, CreatedAt = now };
+            string accessToken = Secrets.New();
+            var account = new Account { PlayerId = NewPlayerId(), Nickname = nickname, CreatedAt = now, LastLoginAt = now };
             account.Identities.Add(new AuthIdentity { Provider = GuestProvider, Subject = Secrets.Hash(guestKey), CreatedAt = now });
 
             await using UsersDbContext db = await _db.CreateDbContextAsync(cancellation);
             db.Accounts.Add(account);
+            db.AccessTokens.Add(NewToken(accessToken, account, now));
             try
             {
                 await db.SaveChangesAsync(cancellation);
-                return new GuestSignUp(Info(account), guestKey);
+                return new GuestSignUp(new AccessGrant(Info(account), accessToken, _options.AccessTokenLifetime), guestKey);
             }
             catch (DbUpdateException e) when (attempt < MaxIdAttempts && IsDuplicateKey(e))
             {
@@ -82,11 +85,10 @@ public sealed class AccountService
         await db.AccessTokens.Where(t => t.AccountId == account.Id && t.ExpiresAt <= now).ExecuteDeleteAsync(cancellation);
 
         string accessToken = Secrets.New();
-        DateTime expiresAt = now + _options.AccessTokenLifetime;
-        db.AccessTokens.Add(new AccessToken { TokenHash = Secrets.Hash(accessToken), AccountId = account.Id, CreatedAt = now, ExpiresAt = expiresAt });
+        db.AccessTokens.Add(NewToken(accessToken, account, now));
         account.LastLoginAt = now;
         await db.SaveChangesAsync(cancellation);
-        return new AccessGrant(Info(account), accessToken, expiresAt);
+        return new AccessGrant(Info(account), accessToken, _options.AccessTokenLifetime);
     }
 
     /// <summary>접속 토큰의 계정. 토큰이 없거나 맞지 않거나 만료됐으면 null.</summary>
@@ -120,6 +122,10 @@ public sealed class AccountService
 
     private static AccountInfo Info(Account account) => new(account.Id, account.PlayerId, account.Nickname);
 
+    /// <summary>account 에 줄 새 접속 토큰 한 줄(값은 해시로만 둔다). 지금부터 UsersOptions.AccessTokenLifetime 동안 쓴다.</summary>
+    private AccessToken NewToken(string accessToken, Account account, DateTime now) =>
+        new() { TokenHash = Secrets.Hash(accessToken), Account = account, CreatedAt = now, ExpiresAt = now + _options.AccessTokenLifetime };
+
     private static void RequireValidNickname(string nickname)
     {
         if (!Nicknames.IsValid(nickname) || Nicknames.Normalize(nickname) != nickname)
@@ -129,7 +135,7 @@ public sealed class AccountService
     /// <summary>새 PlayerId. 글자 수(32)가 256 의 약수라 나머지로 골라도 치우치지 않는다.</summary>
     private static string NewPlayerId()
     {
-        return new string(RandomNumberGenerator.GetBytes(PlayerKeys.IdLength).Select(b => RoomIds.Alphabet[b % RoomIds.Alphabet.Length]).ToArray());
+        return new string(RandomNumberGenerator.GetBytes(PlayerIds.Length).Select(b => RoomIds.Alphabet[b % RoomIds.Alphabet.Length]).ToArray());
     }
 
     internal static bool IsDuplicateKey(DbUpdateException e) =>

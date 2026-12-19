@@ -243,14 +243,14 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         Assert.True((await b.NextAsync("OpponentConnection")).GetProperty("Connected").GetBoolean());
     }
 
-    // 경기 시작은 두 팀의 닉네임과 PlayerId 를 양쪽에 똑같이 보낸다. 닉네임이 같아도 ID 로 구분되고(앞뒤 공백은 잘림),
-    // 같은 플레이어 키로 다음 경기에 들어오면 같은 ID 다.
+    // 경기 시작은 두 팀의 계정(닉네임, PlayerId)을 양쪽에 똑같이 보낸다. 닉네임이 같아도 ID 로 구분되고,
+    // 같은 계정으로 다음 경기에 들어오면(다시 로그인한 토큰이어도) 같은 ID 다.
     [Fact]
-    public async Task MatchStarted_NamesBothPlayers_AndTheSameKeyKeepsItsId()
+    public async Task MatchStarted_NamesBothPlayersByTheirAccounts_AndTheIdStaysWithTheAccount()
     {
-        string key = PlayerKeys.NewKey();
-        (JsonElement first, JsonElement firstOther) = await StartWithAsync(key);
-        (JsonElement second, _) = await StartWithAsync(key);
+        string token = FakeAccounts.Shared.NewToken("홍길동");
+        (JsonElement first, JsonElement firstOther) = await StartWithAsync(token);
+        (JsonElement second, _) = await StartWithAsync(FakeAccounts.Shared.TokenOf(PlayerIdOf(first)!));
 
         JsonElement[] players = first.GetProperty("Players").EnumerateArray().ToArray();
         Assert.Equal(new[] { "홍길동", "홍길동" }, players.Select(player => player.GetProperty("Nickname").GetString()));
@@ -258,12 +258,12 @@ public class MatchFlowTests : IClassFixture<ServerFactory>
         Assert.Equal(first.GetProperty("Players").GetRawText(), firstOther.GetProperty("Players").GetRawText());
         Assert.Equal(PlayerIdOf(first), PlayerIdOf(second));
 
-        // key 로 방을 만든 쪽(먼저 들어감)과 키 없이 들어온 상대로 경기를 시작하고, 양쪽의 경기 시작을 돌려준다.
-        async Task<(JsonElement Mine, JsonElement Other)> StartWithAsync(string playerKey)
+        // accessToken 의 계정으로 방을 만든 쪽(먼저 들어감)과 새 계정의 상대로 경기를 시작하고, 양쪽의 경기 시작을 돌려준다.
+        async Task<(JsonElement Mine, JsonElement Other)> StartWithAsync(string accessToken)
         {
             await using TestClient lobbyA = await TestClient.ConnectAsync(_server);
             await using TestClient lobbyB = await TestClient.ConnectAsync(_server);
-            await EnterOneRoomAsync(lobbyA, lobbyB, Join(nickname: " 홍길동 ", playerKey: playerKey));
+            await EnterOneRoomAsync(lobbyA, lobbyB, Join(accessToken: accessToken));
             await ReadyBothAsync(lobbyA, lobbyB);
             await using TestClient a = await EnterAssignedGameAsync(_server, lobbyA);
             await using TestClient b = await EnterAssignedGameAsync(_server, lobbyB);

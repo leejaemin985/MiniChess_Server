@@ -10,7 +10,7 @@ using MiniChess.Server.Tests.Support;
 namespace MiniChess.Server.Tests;
 
 /// <summary>
-/// 대기방 규칙: 방 만들기와 들어가기, 준비와 경기 배정, 새 사람이 오면 풀리는 준비, 경기 뒤 방 복귀와 복귀 시간, 가득 찬 서버와 서버 자리 대기열, 퇴장, 방 목록, 서버 종료.
+/// 대기방 규칙: 방 만들기와 들어가기, 준비와 경기 배정, 새 사람이 오면 풀리는 준비, 경기 뒤 방 복귀(그 자리의 계정만)와 복귀 시간, 가득 찬 서버와 서버 자리 대기열, 퇴장, 방 목록, 서버 종료.
 /// 가짜 연결과 가짜 시계로 소켓 없이 본다. 경기 종료는 아무도 들어가지 않아 입장 시간 초과로 취소되게 해서 만든다(취소도 방으로 돌아온다).
 /// </summary>
 public class MatchmakerTests
@@ -112,14 +112,14 @@ public class MatchmakerTests
         RoomStateMessage secondRoom = StateOf(second);
 
         var firstBack = new FakeClient("first-back");
-        Assert.Null(_matchmaker.Join(firstBack, Return(firstRoom)));
+        Assert.Null(Back(firstBack, firstRoom));
         Assert.Equal(new[] { true, false }, StateOf(firstBack).Members.Select(member => member.InRoom));
         var newcomer = new FakeClient("newcomer");
         Join(newcomer, MatchMode.Quick);
         Assert.NotEqual(firstRoom.RoomId, StateOf(newcomer).RoomId);
 
         var secondBack = new FakeClient("second-back");
-        Assert.Null(_matchmaker.Join(secondBack, Return(secondRoom)));
+        Assert.Null(Back(secondBack, secondRoom));
         _matchmaker.SetReady(firstBack, true);
         _matchmaker.SetReady(secondBack, true);
 
@@ -134,21 +134,21 @@ public class MatchmakerTests
     {
         var (first, second) = StartAndEndAGame();
         var firstBack = new FakeClient("first-back");
-        _matchmaker.Join(firstBack, Return(StateOf(first)));
-        Assert.Equal(ConnectionErrors.RoomNotFound, _matchmaker.Join(new FakeClient("guess"), Return(StateOf(first), token: "wrong"))?.Code);
+        Back(firstBack, StateOf(first));
+        Assert.Equal(ConnectionErrors.RoomNotFound, Back(new FakeClient("guess"), StateOf(first), token: "wrong")?.Code);
 
         _time.Advance(new LobbyOptions().ReturnTimeout);
 
         RoomStateMessage alone = StateOf(firstBack);
         Assert.Equal(0, alone.YourIndex);
         Assert.Single(alone.Members);
-        Assert.Equal(ConnectionErrors.RoomNotFound, _matchmaker.Join(new FakeClient("second-late"), Return(StateOf(second)))?.Code);
+        Assert.Equal(ConnectionErrors.RoomNotFound, Back(new FakeClient("second-late"), StateOf(second))?.Code);
         var newcomer = new FakeClient("newcomer");
         Join(newcomer, MatchMode.Quick);
         Assert.Equal(alone.RoomId, StateOf(newcomer).RoomId);
 
         var takeover = new FakeClient("takeover");
-        Assert.Null(_matchmaker.Join(takeover, Return(StateOf(firstBack))));
+        Assert.Null(Back(takeover, StateOf(firstBack)));
         Assert.Equal("replaced by a new connection", firstBack.ClosedWith);
         Assert.Equal(2, StateOf(takeover).Members.Count);
     }
@@ -275,46 +275,37 @@ public class MatchmakerTests
         Assert.Equal(ConnectionErrors.Maintenance, Join(new FakeClient("late"), MatchMode.Quick)?.Code);
     }
 
-    // 닉네임이 규칙에 맞지 않으면 거절하고 방에 넣지 않는다.
-    [Theory]
-    [InlineData(null)]
-    [InlineData("가")]
-    [InlineData("홍 길동")]
-    [InlineData("name_1")]
-    public void InvalidNickname_IsRefused_AndNotPlacedInARoom(string? nickname)
-    {
-        Refusal? refusal = _matchmaker.Join(new FakeClient("bad"), new JoinMatchMessage { Mode = MatchMode.Quick, Nickname = nickname });
-
-        Assert.Equal(ConnectionErrors.InvalidNickname, refusal?.Code);
-        Assert.Equal(0, _matchmaker.RoomCount);
-    }
-
-    // 같은 키면 같은 PlayerId, 다른 키면 다른 ID 다. 키가 없거나 형식이 틀리면 참가마다 새 ID 다.
-    // 서버 비밀값이 바뀌면(서버를 다시 켬) 같은 키도 다른 ID 가 된다. ID 는 방 Id 글자로 8자다.
+    // 방에는 받은 계정(닉네임, PlayerId)으로 들어간다. 방 복귀는 그 자리에 들어갔던 계정만 할 수 있고(토큰이 맞아도 다른 계정이면 RoomNotFound),
+    // 돌아올 때 계정의 지금 닉네임으로 바뀐다.
     [Fact]
-    public void PlayerId_FollowsTheKey()
+    public void Return_NeedsTheSeatsAccount_AndTakesItsCurrentNickname()
     {
-        var ids = new PlayerIds();
-        string key = PlayerKeys.NewKey();
-        string id = ids.IdOf(key);
+        var (first, _) = StartAndEndAGame();
+        RoomStateMessage room = StateOf(first);
+        Assert.Equal(("홍길동", "first"), (room.Members[0].Nickname, room.Members[0].PlayerId));
 
-        Assert.Equal(id, ids.IdOf(key));
-        Assert.NotEqual(id, ids.IdOf(PlayerKeys.NewKey()));
-        Assert.NotEqual(ids.IdOf(null), ids.IdOf(null));
-        Assert.NotEqual(ids.IdOf("not-a-key"), ids.IdOf("not-a-key"));
-        Assert.NotEqual(id, new PlayerIds().IdOf(key));
-        Assert.All(new[] { id, ids.IdOf(null) }, value => Assert.True(value.Length == PlayerKeys.IdLength && value.All(c => RoomIds.Alphabet.Contains(c)), value));
+        var thief = new FakeClient("thief");
+        Assert.Equal(ConnectionErrors.RoomNotFound, _matchmaker.Join(thief, Return(room), new PlayerProfile("홍길동", "thief"))?.Code);
+        Assert.Empty(thief.Received);
+
+        var back = new FakeClient("first-back");
+        Assert.Null(_matchmaker.Join(back, Return(room), new PlayerProfile("새이름", "first")));
+        Assert.Equal(("새이름", "first", true), (StateOf(back).Members[0].Nickname, StateOf(back).Members[0].PlayerId, StateOf(back).Members[0].InRoom));
     }
 
     private Refusal? Join(IGameClient client, MatchMode mode, string? roomId = null) => Join(_matchmaker, client, mode, roomId);
 
-    /// <summary>그 방식으로 참가한다(닉네임은 규칙에 맞는 값).</summary>
+    /// <summary>그 방식으로 참가한다. 계정은 닉네임 홍길동, PlayerId 는 연결 Id 다(연결마다 다른 계정).</summary>
     private static Refusal? Join(Matchmaker matchmaker, IGameClient client, MatchMode mode, string? roomId = null) =>
-        matchmaker.Join(client, new JoinMatchMessage { Mode = mode, RoomId = roomId, Nickname = "홍길동" });
+        matchmaker.Join(client, new JoinMatchMessage { Mode = mode, RoomId = roomId }, new PlayerProfile("홍길동", client.Id));
+
+    /// <summary>받은 방 상태의 방으로 그 자리의 계정(같은 PlayerId)으로 돌아간다. token 을 주면 그 방 토큰을 낸다.</summary>
+    private Refusal? Back(IGameClient client, RoomStateMessage state, string? token = null) =>
+        _matchmaker.Join(client, Return(state, token), new PlayerProfile("홍길동", state.Members[state.YourIndex].PlayerId));
 
     /// <summary>받은 방 상태의 방으로 돌아가는 참가 메시지. token 을 주면 그 토큰을 낸다.</summary>
     private static JoinMatchMessage Return(RoomStateMessage state, string? token = null) =>
-        new() { Mode = MatchMode.ReturnToRoom, RoomId = state.RoomId, RoomToken = token ?? state.RoomToken, Nickname = "홍길동" };
+        new() { Mode = MatchMode.ReturnToRoom, RoomId = state.RoomId, RoomToken = token ?? state.RoomToken };
 
     private static RoomStateMessage StateOf(FakeClient client) => client.Last<RoomStateMessage>();
 

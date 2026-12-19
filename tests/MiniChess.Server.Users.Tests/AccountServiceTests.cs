@@ -19,24 +19,32 @@ public class AccountServiceTests
         _accounts = new AccountService(database.Factory, _options, _time);
     }
 
+    // 계정을 만들면 로그인까지 된다: 받은 접속 토큰으로 바로 계정을 찾는다. 게스트 키와 토큰은 해시로만 저장한다.
     [Fact]
-    public async Task CreateGuest_SavesTheAccount_WithAPublicIdAndTheKeyOnlyAsAHash()
+    public async Task CreateGuest_SavesTheAccount_AndLogsIn_KeepingSecretsOnlyAsHashes()
     {
         GuestSignUp signUp = await _accounts.CreateGuestAsync("미니체스");
 
         Assert.Equal("미니체스", signUp.Account.Nickname);
-        Assert.Equal(PlayerKeys.IdLength, signUp.Account.PlayerId.Length);
+        Assert.Equal(PlayerIds.Length, signUp.Account.PlayerId.Length);
         Assert.All(signUp.Account.PlayerId, c => Assert.Contains(c, RoomIds.Alphabet));
         Assert.True(Secrets.IsWellFormed(signUp.GuestKey));
+        Assert.True(Secrets.IsWellFormed(signUp.Login.AccessToken));
+        Assert.Equal(_options.AccessTokenLifetime, signUp.Login.ExpiresIn);
+        Assert.Equal(signUp.Account, await _accounts.FindByAccessTokenAsync(signUp.Login.AccessToken));
+        Assert.DoesNotContain(signUp.GuestKey, signUp.ToString());
+        Assert.DoesNotContain(signUp.Login.AccessToken, signUp.ToString());
 
         await using UsersDbContext db = _database.Factory.CreateDbContext();
         Account saved = await db.Accounts.Include(a => a.Identities).SingleAsync(a => a.Id == signUp.Account.Id);
         Assert.Equal("미니체스", saved.Nickname);
         Assert.Equal(signUp.Account.PlayerId, saved.PlayerId);
-        Assert.Null(saved.LastLoginAt);
+        Assert.Equal(_time.GetUtcNow().UtcDateTime, saved.LastLoginAt);
         AuthIdentity identity = Assert.Single(saved.Identities);
         Assert.Equal(AccountService.GuestProvider, identity.Provider);
         Assert.Equal(Secrets.Hash(signUp.GuestKey), identity.Subject);
+        AccessToken token = await db.AccessTokens.SingleAsync(t => t.AccountId == signUp.Account.Id);
+        Assert.Equal(Secrets.Hash(signUp.Login.AccessToken), token.TokenHash);
     }
 
     [Fact]
@@ -66,20 +74,20 @@ public class AccountServiceTests
     public async Task LogInGuest_WithTheKey_IssuesATokenThatFindsTheAccount()
     {
         GuestSignUp signUp = await _accounts.CreateGuestAsync("로그인");
+        _time.Advance(TimeSpan.FromHours(1));
 
         AccessGrant? grant = await _accounts.LogInGuestAsync(signUp.GuestKey);
 
         Assert.NotNull(grant);
         Assert.Equal(signUp.Account, grant.Account);
-        Assert.Equal(_time.GetUtcNow().UtcDateTime + _options.AccessTokenLifetime, grant.ExpiresAt);
-        Assert.NotEqual(signUp.GuestKey, grant.AccessToken);
+        Assert.Equal(_options.AccessTokenLifetime, grant.ExpiresIn);
+        Assert.NotEqual(signUp.Login.AccessToken, grant.AccessToken);
         Assert.Equal(signUp.Account, await _accounts.FindByAccessTokenAsync(grant.AccessToken));
 
         await using UsersDbContext db = _database.Factory.CreateDbContext();
         Account saved = await db.Accounts.SingleAsync(a => a.Id == signUp.Account.Id);
         Assert.Equal(_time.GetUtcNow().UtcDateTime, saved.LastLoginAt);
-        AccessToken token = await db.AccessTokens.SingleAsync(t => t.AccountId == signUp.Account.Id);
-        Assert.Equal(Secrets.Hash(grant.AccessToken), token.TokenHash);
+        Assert.Contains(Secrets.Hash(grant.AccessToken), await db.AccessTokens.Where(t => t.AccountId == signUp.Account.Id).Select(t => t.TokenHash).ToListAsync());
     }
 
     [Fact]
@@ -119,14 +127,13 @@ public class AccountServiceTests
         GuestSignUp mine = await _accounts.CreateGuestAsync("내계정");
         GuestSignUp other = await _accounts.CreateGuestAsync("남의계정");
         AccessGrant myOld = (await _accounts.LogInGuestAsync(mine.GuestKey))!;
-        AccessGrant otherOld = (await _accounts.LogInGuestAsync(other.GuestKey))!;
         _time.Advance(_options.AccessTokenLifetime);
 
         AccessGrant myNew = (await _accounts.LogInGuestAsync(mine.GuestKey))!;
 
         await using UsersDbContext db = _database.Factory.CreateDbContext();
         Assert.Equal(new[] { Secrets.Hash(myNew.AccessToken) }, await db.AccessTokens.Where(t => t.AccountId == mine.Account.Id).Select(t => t.TokenHash).ToListAsync());
-        Assert.Equal(new[] { Secrets.Hash(otherOld.AccessToken) }, await db.AccessTokens.Where(t => t.AccountId == other.Account.Id).Select(t => t.TokenHash).ToListAsync());
+        Assert.Equal(new[] { Secrets.Hash(other.Login.AccessToken) }, await db.AccessTokens.Where(t => t.AccountId == other.Account.Id).Select(t => t.TokenHash).ToListAsync());
         Assert.NotEqual(myOld.AccessToken, myNew.AccessToken);
     }
 

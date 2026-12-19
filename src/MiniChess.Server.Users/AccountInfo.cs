@@ -9,14 +9,16 @@ public sealed record AccountInfo(long Id, string PlayerId, string Nickname)
     public override string ToString() => $"{Nickname}#{PlayerId}";
 }
 
-/// <summary>새 게스트 계정과 그 게스트 키. 키는 이때 한 번만 알 수 있다(서버는 해시만 둔다). ToString 은 키를 숨긴다.</summary>
-public sealed record GuestSignUp(AccountInfo Account, string GuestKey)
+/// <summary>로그인으로 받은 접속 토큰과 쓸 수 있는 남은 시간. ToString 은 토큰을 숨긴다.</summary>
+public sealed record AccessGrant(AccountInfo Account, string AccessToken, TimeSpan ExpiresIn)
 {
-    public override string ToString() => $"{Account} (guest key)";
+    public override string ToString() => $"{Account} (access token for {ExpiresIn})";
 }
 
-/// <summary>로그인으로 받은 접속 토큰과 만료 시각(UTC). ToString 은 토큰을 숨긴다.</summary>
-public sealed record AccessGrant(AccountInfo Account, string AccessToken, DateTime ExpiresAt)
+/// <summary>새 게스트 계정의 로그인 결과와 게스트 키. 키는 이때 한 번만 알 수 있다(서버는 해시만 둔다). ToString 은 키와 토큰을 숨긴다.</summary>
+public sealed record GuestSignUp(AccessGrant Login, string GuestKey)
 {
-    public override string ToString() => $"{Account} (access token until {ExpiresAt:u})";
+    public AccountInfo Account => Login.Account;
+
+    public override string ToString() => $"{Account} (guest key, access token)";
 }

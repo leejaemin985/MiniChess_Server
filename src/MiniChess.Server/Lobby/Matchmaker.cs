@@ -7,7 +7,7 @@ namespace MiniChess.Server.Lobby;
 
 /// <summary>
 /// 대기방 규칙. 참가 방식(MatchMode)대로 방(RoomRegistry)에 넣고, 방이 바뀔 때마다 방에 있는 사람에게 방 상태(RoomStateMessage)를 보낸다.
-///   - 참가할 때 닉네임(Nicknames 규칙)을 검사하고 PlayerId 를 정한다(PlayerIds). 방에서는 처음 들어올 때의 플레이어를 그대로 쓴다.
+///   - 참가하는 플레이어(닉네임, PlayerId)는 부르는 쪽(LobbyEntry)이 로그인한 계정으로 정해 넘긴다. 방 복귀는 그 자리의 계정만 할 수 있고, 돌아올 때 계정의 지금 닉네임으로 바꾼다.
 ///   - 빠른 입장: 들어갈 수 있는 방 중 가장 오래된 곳에 들어가고, 없으면 방을 만든다. 방 만들기: 새 방을 만든다. 방 입장: 그 Id 의 방에 들어간다.
 ///   - 새 사람이 들어오면 모두의 준비가 풀린다. 두 사람이 모두 방에 있고 준비하면 인게임 세션을 만들어(GameHost.TryCreate)
 ///     자리마다 좌석 토큰을 담은 경기 배정(GameAssignedMessage)을 보내고 로비 연결을 닫는다. 첫 자리가 Player1 이다. 자리와 방은 남는다.
@@ -25,7 +25,6 @@ public sealed class Matchmaker
 {
     private readonly object _gate = new();
     private readonly RoomRegistry _rooms = new();
-    private readonly PlayerIds _playerIds = new();
     private readonly GameHost _games;
     private readonly LobbyOptions _options;
     private readonly TimeProvider _time;
@@ -76,22 +75,16 @@ public sealed class Matchmaker
     }
 
     /// <summary>
-    /// 참가 메시지의 방식대로 방에 넣는다(방 복귀면 그 자리에 다시 붙인다). 들어갈 수 없으면 거절 사유를 돌려준다(방에 넣지 않는다).
-    /// 방 Id 는 대소문자를 무시한다. 닉네임은 앞뒤 공백을 자른 값을 쓴다.
+    /// 참가 메시지의 방식대로 player 를 방에 넣는다(방 복귀면 그 자리에 다시 붙인다). 들어갈 수 없으면 거절 사유를 돌려준다(방에 넣지 않는다).
+    /// player 는 로그인한 계정이다(접속 토큰 확인은 부르는 쪽이 잠금 밖에서 한다). 방 Id 는 대소문자를 무시한다.
     /// </summary>
-    public Refusal? Join(IGameClient client, JoinMatchMessage join)
+    public Refusal? Join(IGameClient client, JoinMatchMessage join, PlayerProfile player)
     {
         lock (_gate)
         {
             if (_stopping)
                 return new Refusal(ConnectionErrors.Maintenance, "server stopping");
 
-            // 맞지 않는 닉네임은 로그에 그대로 남기지 않는다(줄바꿈 같은 글자가 섞일 수 있다).
-            string? nickname = Nicknames.Normalize(join.Nickname);
-            if (!Nicknames.IsValid(nickname))
-                return new Refusal(ConnectionErrors.InvalidNickname, $"nickname of {nickname?.Length ?? 0} chars breaks the rule");
-
-            var player = new PlayerProfile(nickname!, _playerIds.IdOf(join.PlayerKey));
             switch (join.Mode)
             {
                 case MatchMode.Quick:
@@ -117,7 +110,7 @@ public sealed class Matchmaker
                     return null;
 
                 case MatchMode.ReturnToRoom:
-                    return Return(client, join);
+                    return Return(client, join, player);
 
                 default:
                     return new Refusal(ConnectionErrors.UpdateRequired, $"unknown match mode {join.Mode}");
@@ -215,8 +208,11 @@ public sealed class Matchmaker
         SendState(room);
     }
 
-    /// <summary>방 토큰의 자리에 client 를 다시 붙인다(_gate 안에서). 그 자리에 앞 연결이 남아 있으면 넘겨받고 앞 연결을 닫는다.</summary>
-    private Refusal? Return(IGameClient client, JoinMatchMessage join)
+    /// <summary>
+    /// 방 토큰의 자리에 client 를 다시 붙인다(_gate 안에서). 그 자리에 들어갔던 계정(PlayerId)이어야 하고, 자리의 닉네임은 계정의 지금 닉네임으로 바꾼다.
+    /// 그 자리에 앞 연결이 남아 있으면 넘겨받고 앞 연결을 닫는다.
+    /// </summary>
+    private Refusal? Return(IGameClient client, JoinMatchMessage join, PlayerProfile player)
     {
         Room? room = _rooms.Find(RoomIds.Normalize(join.RoomId));
         if (room == null)
@@ -225,8 +221,11 @@ public sealed class Matchmaker
         RoomSeat? seat = room.Seats.FirstOrDefault(candidate => candidate.Token.Matches(join.RoomToken));
         if (seat == null)
             return new Refusal(ConnectionErrors.RoomNotFound, $"no seat in room {room.Id} for the token");
+        if (seat.Player.PlayerId != player.PlayerId)
+            return new Refusal(ConnectionErrors.RoomNotFound, $"seat in room {room.Id} belongs to {seat.Player}, not {player}");
 
         IGameClient? previous = _rooms.Attach(room, seat, client);
+        seat.Player = player;
         seat.ReturnBy = null;
         previous?.Close("replaced by a new connection");
         _logger.LogInformation("{Client} ({Player}) returned to room {Room}", client.Id, seat.Player, room.Id);

@@ -6,12 +6,14 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using MiniChess.Server.Game;
 using MiniChess.Server.Lobby;
+using MiniChess.Server.Users;
 
 namespace MiniChess.Server.Tests.Support;
 
 /// <summary>
 /// 테스트용 서버. 경고 이상만 콘솔 로그에 남겨 테스트 출력이 서버 로그로 덮이지 않게 하고, 파일 로그는 쓰지 않는다.
-/// 사용자 DB 는 쓰지 않는다(시작할 때의 마이그레이션 UsersMigration 을 빼므로 MySQL 없이 돈다. DB 는 MiniChess.Server.Users.Tests 가 본다).
+/// 사용자 DB 는 쓰지 않는다. 시작할 때의 마이그레이션(UsersMigration)을 빼고 계정은 메모리 가짜(FakeAccounts.Shared)로 바꾸므로 MySQL 없이 돈다
+/// (DB 는 MiniChess.Server.Users.Tests 가 본다).
 /// </summary>
 public sealed class ServerFactory : WebApplicationFactory<Program>
 {
@@ -26,6 +28,7 @@ public sealed class ServerFactory : WebApplicationFactory<Program>
         {
             foreach (ServiceDescriptor migration in services.Where(s => s.ImplementationType == typeof(UsersMigration)).ToList())
                 services.Remove(migration);
+            services.AddSingleton<IAccounts>(FakeAccounts.Shared);
         });
     }
 

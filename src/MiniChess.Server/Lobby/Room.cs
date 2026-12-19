@@ -69,7 +69,8 @@ public sealed class RoomSeat
         Client = client;
     }
 
-    public PlayerProfile Player { get; }
+    /// <summary>이 자리의 계정(닉네임, PlayerId). 방 복귀 때 같은 계정의 지금 닉네임으로 바뀐다.</summary>
+    public PlayerProfile Player { get; internal set; }
 
     /// <summary>경기가 끝난 뒤 이 자리로 돌아올 때 내는 토큰(좌석 토큰과 같은 형식). 값은 로그에 남기지 않는다.</summary>
     public SessionToken Token { get; } = SessionToken.New();

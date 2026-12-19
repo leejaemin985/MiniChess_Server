@@ -6,12 +6,13 @@ using MiniChess.Protocol.Requests;
 using MiniChess.Server.Game;
 using MiniChess.Server.Lobby;
 using MiniChess.Server.Tests.Support;
+using MiniChess.Server.Users;
 using static MiniChess.Server.Tests.Support.MatchSteps;
 
 namespace MiniChess.Server.Tests;
 
 /// <summary>
-/// 로비 연결(/ws): 참가 검사(버전, 설정 지문), 연결 확인, 대기방(빠른 입장, 방 Id 로 입장), 준비와 경기 배정.
+/// 로비 연결(/ws): 참가 검사(버전, 설정 지문, 로그인), 연결 확인, 대기방(빠른 입장, 방 Id 로 입장), 준비와 경기 배정.
 /// 대기방 규칙의 세부(준비 풀림, 방 복귀와 복귀 시간, 서버 자리 대기열, 퇴장, 방 목록, 서버 종료)는 MatchmakerTests 가 소켓 없이 본다.
 /// </summary>
 public class LobbyTests : IClassFixture<ServerFactory>
@@ -127,16 +128,37 @@ public class LobbyTests : IClassFixture<ServerFactory>
         Assert.Equal(ConnectionErrors.RoomFull, await late.NextErrorAsync());
     }
 
-    // 닉네임이 규칙에 맞지 않으면 이유를 보내고 닫는다.
+    // 접속 토큰이 없거나, 모르는 토큰이거나, 만료됐으면 LoginRequired 를 보내고 닫는다(방에 넣지 않는다).
     [Fact]
-    public async Task InvalidNickname_IsRejected()
+    public async Task Join_WithoutAValidAccessToken_IsRejectedWithLoginRequired()
     {
+        string expired = FakeAccounts.Shared.NewToken();
+        FakeAccounts.Shared.Expire(expired);
+        JoinMatchMessage withoutToken = Join();
+        withoutToken.AccessToken = null;
+
+        foreach (JoinMatchMessage join in new[] { withoutToken, Join(accessToken: "unknown-token"), Join(accessToken: expired) })
+        {
+            await using TestClient client = await TestClient.ConnectAsync(_server);
+            await client.SendAsync(join);
+
+            Assert.Equal(ConnectionErrors.LoginRequired, await client.NextErrorAsync());
+            await client.WaitClosedAsync();
+        }
+    }
+
+    // 방에는 접속 토큰의 계정(닉네임, PlayerId)으로 들어간다.
+    [Fact]
+    public async Task Join_EntersTheRoomAsTheTokensAccount()
+    {
+        string token = FakeAccounts.Shared.NewToken("임꺽정");
+        AccountInfo account = (await FakeAccounts.Shared.FindByAccessTokenAsync(token))!;
         await using TestClient client = await TestClient.ConnectAsync(_server);
 
-        await client.SendAsync(Join(nickname: "홍길동!"));
+        await client.SendAsync(Join(MatchMode.CreateRoom, accessToken: token));
 
-        Assert.Equal(ConnectionErrors.InvalidNickname, await client.NextErrorAsync());
-        await client.WaitClosedAsync();
+        JsonElement member = Assert.Single((await client.NextAsync("RoomState")).GetProperty("Members").EnumerateArray());
+        Assert.Equal((account.Nickname, account.PlayerId), (member.GetProperty("Nickname").GetString(), member.GetProperty("PlayerId").GetString()));
     }
 
     [Fact]

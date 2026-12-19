@@ -1,0 +1,84 @@
+using System.Collections.Concurrent;
+using MiniChess.Protocol;
+using MiniChess.Server.Users;
+
+namespace MiniChess.Server.Tests.Support;
+
+/// <summary>
+/// 메모리 계정 목록(IAccounts). 서버 테스트가 MySQL 없이 돈다. 테스트 서버(ServerFactory)는 모두 Shared 하나를 쓴다(테스트끼리는 각자 만든 계정만 본다).
+/// 실제 규칙(해시 저장, 만료, DB)은 MiniChess.Server.Users.Tests 가 본다. 여기서는 토큰이 맞는지, 계정의 닉네임과 PlayerId 만 흉내 낸다.
+/// </summary>
+internal sealed class FakeAccounts : IAccounts
+{
+    public static FakeAccounts Shared { get; } = new();
+
+    public static readonly TimeSpan Lifetime = TimeSpan.FromDays(1);
+
+    private readonly ConcurrentDictionary<long, AccountInfo> _accounts = new();
+    private readonly ConcurrentDictionary<string, long> _tokens = new();
+    private readonly ConcurrentDictionary<string, long> _guestKeys = new();
+    private long _lastId;
+
+    /// <summary>새 계정을 만들고 그 계정의 새 접속 토큰을 준다(로비 참가에 쓴다).</summary>
+    public string NewToken(string nickname = "홍길동") => Issue(Create(nickname));
+
+    /// <summary>PlayerId 의 계정으로 다시 로그인한 새 접속 토큰(방 복귀처럼 같은 계정으로 다시 참가할 때).</summary>
+    public string TokenOf(string playerId) => Issue(_accounts.Values.Single(account => account.PlayerId == playerId));
+
+    /// <summary>토큰을 만료시킨다(다음 조회부터 null).</summary>
+    public void Expire(string accessToken) => _tokens.TryRemove(accessToken, out _);
+
+    public Task<GuestSignUp> CreateGuestAsync(string nickname, CancellationToken cancellation = default)
+    {
+        if (!Nicknames.IsValid(nickname) || Nicknames.Normalize(nickname) != nickname)
+            throw new ArgumentException("닉네임이 규칙에 맞지 않는다", nameof(nickname));
+
+        AccountInfo account = Create(nickname);
+        string guestKey = "guest-" + Guid.NewGuid().ToString("N");
+        _guestKeys[guestKey] = account.Id;
+        return Task.FromResult(new GuestSignUp(new AccessGrant(account, Issue(account), Lifetime), guestKey));
+    }
+
+    public Task<AccessGrant?> LogInGuestAsync(string? guestKey, CancellationToken cancellation = default)
+    {
+        AccessGrant? grant = guestKey != null && _guestKeys.TryGetValue(guestKey, out long id)
+            ? new AccessGrant(_accounts[id], Issue(_accounts[id]), Lifetime)
+            : null;
+        return Task.FromResult(grant);
+    }
+
+    public Task<AccountInfo?> FindByAccessTokenAsync(string? accessToken, CancellationToken cancellation = default)
+    {
+        AccountInfo? account = accessToken != null && _tokens.TryGetValue(accessToken, out long id) ? _accounts[id] : null;
+        return Task.FromResult(account);
+    }
+
+    public Task<AccountInfo?> ChangeNicknameAsync(long accountId, string nickname, CancellationToken cancellation = default)
+    {
+        if (!Nicknames.IsValid(nickname) || Nicknames.Normalize(nickname) != nickname)
+            throw new ArgumentException("닉네임이 규칙에 맞지 않는다", nameof(nickname));
+        if (!_accounts.TryGetValue(accountId, out AccountInfo? account))
+            return Task.FromResult<AccountInfo?>(null);
+
+        AccountInfo changed = account with { Nickname = nickname };
+        _accounts[accountId] = changed;
+        return Task.FromResult<AccountInfo?>(changed);
+    }
+
+    /// <summary>새 계정. PlayerId 는 Id 로 만든 PlayerIds 형식의 값이다.</summary>
+    private AccountInfo Create(string nickname)
+    {
+        long id = Interlocked.Increment(ref _lastId);
+        string playerId = new(Enumerable.Range(0, PlayerIds.Length).Select(i => RoomIds.Alphabet[(int)(id >> (5 * i)) & 31]).ToArray());
+        var account = new AccountInfo(id, playerId, nickname);
+        _accounts[id] = account;
+        return account;
+    }
+
+    private string Issue(AccountInfo account)
+    {
+        string token = "access-" + Guid.NewGuid().ToString("N");
+        _tokens[token] = account.Id;
+        return token;
+    }
+}

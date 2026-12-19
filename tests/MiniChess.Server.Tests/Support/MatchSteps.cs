@@ -12,20 +12,24 @@ public static class MatchSteps
 {
     private static readonly string[] Lineup = { ChemistPiece.PieceId, ArcherPiece.PieceId, GardenerPiece.PieceId, ScythePiece.PieceId };
 
-    /// <summary>참가 메시지. 닉네임은 기본으로 규칙에 맞는 값, 플레이어 키는 주지 않으면 없음(참가마다 새 PlayerId).</summary>
-    public static JoinMatchMessage Join(
-        MatchMode mode = MatchMode.Quick, string? roomId = null, string? nickname = "홍길동", string? playerKey = null, string? roomToken = null)
+    /// <summary>참가 메시지. 접속 토큰을 주지 않으면 새 계정(닉네임 홍길동)의 토큰을 낸다(참가마다 다른 계정, 다른 PlayerId).</summary>
+    public static JoinMatchMessage Join(MatchMode mode = MatchMode.Quick, string? roomId = null, string? accessToken = null, string? roomToken = null)
     {
         return new JoinMatchMessage
         {
             ProtocolVersion = ProtocolInfo.Version, ConfigHash = OnlineMatch.ConfigHash(), Mode = mode, RoomId = roomId, RoomToken = roomToken,
-            Nickname = nickname, PlayerKey = playerKey,
+            AccessToken = accessToken ?? FakeAccounts.Shared.NewToken(),
         };
     }
 
-    /// <summary>받은 방 상태의 방으로 돌아가는 참가 메시지(방 Id 와 내 방 토큰).</summary>
+    /// <summary>받은 방 상태의 방으로 돌아가는 참가 메시지(방 Id, 내 방 토큰, 그 자리 계정으로 다시 로그인한 접속 토큰).</summary>
     public static JoinMatchMessage Return(JsonElement roomState) =>
-        Join(MatchMode.ReturnToRoom, roomState.GetProperty("RoomId").GetString(), roomToken: roomState.GetProperty("RoomToken").GetString());
+        Join(MatchMode.ReturnToRoom, roomState.GetProperty("RoomId").GetString(), FakeAccounts.Shared.TokenOf(MyPlayerId(roomState)),
+            roomState.GetProperty("RoomToken").GetString());
+
+    /// <summary>받은 방 상태에서 내 자리(YourIndex)의 PlayerId.</summary>
+    public static string MyPlayerId(JsonElement roomState) =>
+        roomState.GetProperty("Members")[roomState.GetProperty("YourIndex").GetInt32()].GetProperty("PlayerId").GetString()!;
 
     /// <summary>
     /// 두 로비 연결을 한 방에 넣는다. A 가 방을 만들고 B 가 그 Id 로 들어오므로 다른 테스트가 남긴 방과 섞이지 않는다(A 가 첫 자리).

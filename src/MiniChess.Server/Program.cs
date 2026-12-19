@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.Logging.Abstractions;
 using MiniChess.Protocol;
 using MiniChess.Server;
+using MiniChess.Server.Accounts;
 using MiniChess.Server.Entry;
 using MiniChess.Server.Game;
 using MiniChess.Server.Lobby;
@@ -38,6 +39,8 @@ builder.Services.AddSingleton(services => Settings<UsersOptions>(services, "User
 // 서버가 접속을 받기 전에 스키마를 최신으로 올리고(UsersMigration), DB 에 연결하지 못하면 시작하지 않는다.
 builder.Services.AddDbContextFactory<UsersDbContext>((services, options) => UsersDatabase.Configure(options, UsersConnectionString(services)));
 builder.Services.AddHostedService<UsersMigration>();
+builder.Services.AddSingleton<IAccounts, AccountService>();
+AccountEndpoints.AddServices(builder.Services);
 
 // 리버스 프록시 뒤에서는 프록시가 보낸 X-Forwarded-For 의 주소를 클라이언트 주소로 쓴다(주소별 연결 제한, /status).
 // 같은 PC 의 프록시(루프백)는 기본으로 믿고, 다른 PC 의 프록시는 Server:TrustedProxies 에 넣는다. 믿지 않는 곳에서 온 이 헤더는 무시한다(주소를 속이지 못하게).
@@ -63,6 +66,8 @@ WebApplication app = builder.Build();
 app.UseForwardedHeaders();
 app.UseWebSockets();
 app.UseCors();
+// 속도 제한은 프록시가 보낸 클라이언트 주소로 센다(UseForwardedHeaders 뒤). 지금은 게스트 계정 만들기에만 붙는다(AccountEndpoints).
+app.UseRateLimiter();
 
 // 서버를 끌 때(Ctrl+C 등): 연결이 끊기기 전에 대기방을 닫고(방에 있던 연결도 닫음), 남은 경기를 승자 없이 끝내고,
 // 마지막으로 남은 연결(첫 메시지 전 등)을 닫는다. 이렇게 하지 않으면 서버가 연결을 끊는 순서대로 먼저 끊긴 쪽이 진다.
@@ -94,6 +99,9 @@ app.MapGet("/" + ProtocolInfo.RoomsPath, (HttpContext context, Matchmaker rooms)
         return Results.Text(ProtocolJson.Encode(rooms.ListRooms()), "application/json", System.Text.Encoding.UTF8);
     })
     .RequireCors(RoomListCors);
+
+// 계정 HTTP API(Protocol 의 Accounts): 게스트 계정 만들기, 게스트 키로 로그인, 내 계정, 닉네임 바꾸기. 규칙은 AccountEndpoints 요약 주석.
+AccountEndpoints.Map(app);
 
 // 클라이언트 접속 지점(WebSocket). 메시지 형식은 MiniChess.Protocol.ProtocolJson 참고. 연결 하나의 처리는 ClientEntry 가 맡는다.
 // 로비 연결: 대기방 참가(JoinMatch)와 준비. 두 사람이 모두 준비하면 경기 배정(GameAssigned)을 보내고 닫는다. 경기가 끝나면 새 로비 연결로 방에 돌아온다.

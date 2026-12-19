@@ -32,7 +32,7 @@ public sealed class UsersDbContext : DbContext
         model.Entity<Account>(account =>
         {
             account.ToTable("accounts");
-            account.Property(a => a.PlayerId).HasMaxLength(PlayerKeys.IdLength).IsFixedLength().HasCharSet(Ascii).UseCollation(AsciiExact);
+            account.Property(a => a.PlayerId).HasMaxLength(PlayerIds.Length).IsFixedLength().HasCharSet(Ascii).UseCollation(AsciiExact);
             account.HasIndex(a => a.PlayerId).IsUnique();
             account.Property(a => a.Nickname).HasMaxLength(Nicknames.MaxLength);
             account.HasMany(a => a.Identities).WithOne(i => i.Account).HasForeignKey(i => i.AccountId).OnDelete(DeleteBehavior.Cascade);

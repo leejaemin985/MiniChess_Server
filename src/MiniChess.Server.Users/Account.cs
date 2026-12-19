@@ -9,7 +9,7 @@ internal sealed class Account
     /// <summary>DB 안의 키. 서버 안에서만 쓰고 클라이언트에 보내지 않는다.</summary>
     public long Id { get; set; }
 
-    /// <summary>공개 Id(PlayerKeys.IdLength 자, RoomIds.Alphabet). 같은 닉네임을 구분하는 값이고 계정이 있는 동안 바뀌지 않는다.</summary>
+    /// <summary>공개 Id(PlayerIds.Length 자, RoomIds.Alphabet). 같은 닉네임을 구분하는 값이고 계정이 있는 동안 바뀌지 않는다.</summary>
     public string PlayerId { get; set; } = "";
 
     /// <summary>닉네임(Nicknames 규칙). 다른 계정과 겹쳐도 된다.</summary>

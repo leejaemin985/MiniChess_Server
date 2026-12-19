@@ -70,20 +70,19 @@ public class PlayerConnectionTests
         Assert.DoesNotContain(logs.Messages, message => message.Contains("secret-token"));
     }
 
-    // 받은 참가 메시지의 플레이어 키도 Debug 로그에 남지 않는다(닉네임은 남는다).
+    // 받은 참가 메시지의 접속 토큰도 Debug 로그에 남지 않는다(참가 방식은 남는다).
     [Fact]
-    public async Task DebugLog_HidesPlayerKeys()
+    public async Task DebugLog_HidesAccessTokens()
     {
         var logs = new ListLogger();
         var socket = new SlowSocket(TimeSpan.Zero);
-        string key = PlayerKeys.NewKey();
-        socket.Incoming.Enqueue(ProtocolJson.Encode(new JoinMatchMessage { Nickname = "홍길동", PlayerKey = key }));
+        socket.Incoming.Enqueue(ProtocolJson.Encode(new JoinMatchMessage { Mode = MatchMode.CreateRoom, AccessToken = "secret-access-token" }));
         var connection = new PlayerConnection(socket, logs, new ServerOptions());
 
         Assert.NotNull(await connection.ReceiveAsync(CancellationToken.None));
 
-        Assert.Contains(logs.Messages, message => message.Contains("JoinMatch") && message.Contains("홍길동"));
-        Assert.DoesNotContain(logs.Messages, message => message.Contains(key));
+        Assert.Contains(logs.Messages, message => message.Contains("JoinMatch") && message.Contains("CreateRoom"));
+        Assert.DoesNotContain(logs.Messages, message => message.Contains("secret-access-token"));
     }
 
     /// <summary>모든 수준의 로그 문장을 모은다.</summary>
