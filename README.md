@@ -17,7 +17,7 @@
 | 진입 | 접속을 받아 연결 수를 제한하고 첫 메시지를 검사(버전, 설정 지문)한 뒤, 연결마다 로비나 인게임의 메시지 루프를 돈다 | `src/MiniChess.Server/` 의 `Program.cs`, `Entry/`, `Connections/` |
 | 로비 | 대기방(빠른 입장, 방 만들기, 방 Id 로 입장, 경기 뒤 복귀)과 준비. 두 사람이 준비하면 인게임 세션을 만들어 배정한다 | `src/MiniChess.Server/Lobby/` |
 | 인게임 | 경기 세션. 좌석 토큰으로 들어온 연결만 받아 경기를 진행한다. 로비와 ASP.NET 을 모른다 | `src/MiniChess.Server.Game/`(별도 라이브러리) |
-| 사용자 | 계정, 게스트 로그인, 접속 토큰과 그 저장(MySQL, EF Core). ASP.NET, 로비, 인게임을 모른다 | `src/MiniChess.Server.Users/`(별도 라이브러리) |
+| 사용자 | 계정, 아이디/비밀번호와 게스트 로그인, 비밀번호 해시, 접속 토큰과 그 저장(MySQL, EF Core). ASP.NET, 로비, 인게임을 모른다 | `src/MiniChess.Server.Users/`(별도 라이브러리) |
 
 ### 폴더 지도
 
@@ -27,9 +27,9 @@
 | `src/MiniChess.Server/Entry/` | 연결 하나의 입구와 수명. 연결 목록(연결 수 제한), 첫 메시지 검사, 로비 연결과 인게임 연결의 메시지 루프 | `ClientEntry`, `EntryCheck`, `ConnectionRegistry`, `LobbyEntry`, `GameEntry`, `SeatMessages` |
 | `src/MiniChess.Server/Connections/` | WebSocket 연결 하나: 받기(무응답 제한), 보내기 큐, Debug 로그의 비밀 값 가림. 대기방과 세션에는 `IGameClient` 로 넘어간다 | `PlayerConnection` |
 | `src/MiniChess.Server/Lobby/` | 대기방 규칙, 방 목록과 서버 자리 대기열 | `Matchmaker`, `RoomRegistry`, `Room`(`RoomSeat`), `LobbyOptions` |
-| `src/MiniChess.Server/Accounts/` | 계정 HTTP API(게스트 계정 만들기, 게스트 키로 로그인, 내 계정, 닉네임 바꾸기): 본문 읽기, 실패 코드, CORS, 게스트 계정 만들기의 주소별 속도 제한 | `AccountEndpoints` |
+| `src/MiniChess.Server/Accounts/` | 계정 HTTP API(아이디/비밀번호와 게스트의 계정 만들기와 로그인, 내 계정, 닉네임 바꾸기): 본문 읽기, 실패 코드, CORS, 계정 만들기와 비밀번호 로그인의 주소별 속도 제한 | `AccountEndpoints` |
 | `src/MiniChess.Server.Game/` | 세션 목록과 세션 하나(입장, 명령, 시간 초과, 끊김과 재접속, 무효 처리), 재현 기록, 좌석 토큰 | `GameHost`, `GameSession`, `GameSeat`(`EnterResult`, `GameSessionTicket`), `MatchRecord`, `SessionToken`, `IGameClient`, `GameSessionOptions` |
-| `src/MiniChess.Server.Users/` | 계정 만들기(로그인까지), 게스트 로그인, 접속 토큰으로 계정 찾기, 닉네임 바꾸기. DB 표(`UsersDbContext`)와 마이그레이션(`Migrations/`, 도구가 만든 파일) | `IAccounts`, `AccountService`, `UsersDbContext`, `UsersDatabase`, `AccountInfo`(`AccessGrant`, `GuestSignUp`), `Secrets`, `UsersOptions` |
+| `src/MiniChess.Server.Users/` | 계정 만들기(로그인까지), 아이디/비밀번호와 게스트 로그인, 비밀번호 해시, 접속 토큰으로 계정 찾기, 닉네임 바꾸기. DB 표(`UsersDbContext`)와 마이그레이션(`Migrations/`, 도구가 만든 파일) | `IAccounts`, `AccountService`, `PasswordHasher`, `UsersDbContext`, `UsersDatabase`, `AccountInfo`(`AccessGrant`, `GuestSignUp`), `Secrets`, `UsersOptions` |
 | `tests/` | 세 테스트 프로젝트. 아래 6장 "테스트 지도" | |
 | `.config/dotnet-tools.json` | 마이그레이션 도구(`dotnet ef`). `dotnet tool restore` 로 받는다 | |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 | |
@@ -50,7 +50,7 @@
 ### 이름이 헷갈리는 것
 - **경기, 세션, 방**: 경기는 Core 의 `GameController` 하나다. 세션(`GameSession`)은 서버에서 경기 하나를 돌리는 단위(좌석, 시간 제한, 재현 기록)이고 세션 Id 로 찾는다. 방(`Room`)은 로비의 두 자리 대기방이고, 경기가 끝나면 같은 방으로 돌아와 다음 경기를 한다.
 - **자리와 좌석**: 자리(`RoomSeat`)는 대기방의 자리, 좌석(`GameSession` 안의 `Seat`, 밖으로는 `GameSeat`)은 세션의 팀 자리다. 방의 첫 자리가 Player1 좌석이 된다.
-- **토큰과 키**: 좌석 토큰(메시지 필드와 서버 타입 이름이 `SessionToken`), 방 토큰(`RoomToken`, 같은 `SessionToken` 타입), 게스트 키(계정에 로그인하는 오래 쓰는 비밀. HTTP 로만 오간다), 접속 토큰(로그인으로 받는 만료 있는 비밀. 로비 참가의 `JoinMatch.AccessToken` 과 내 계정 API 의 `Authorization: Bearer`). 모두 비밀이다(2장 3). 세션 Id, 방 Id, PlayerId, 닉네임은 공개 값이다.
+- **토큰과 키**: 좌석 토큰(메시지 필드와 서버 타입 이름이 `SessionToken`), 방 토큰(`RoomToken`, 같은 `SessionToken` 타입), 비밀번호 페퍼(비밀번호 해시에 섞는 서버 비밀 키. 설정 `PasswordPeppers` 에만 있다), 게스트 키(계정에 로그인하는 오래 쓰는 비밀. HTTP 로만 오간다), 접속 토큰(로그인으로 받는 만료 있는 비밀. 로비 참가의 `JoinMatch.AccessToken` 과 내 계정 API 의 `Authorization: Bearer`). 모두 비밀이다(2장 3). 세션 Id, 방 Id, PlayerId, 닉네임은 공개 값이다.
 - **계정 Id 와 PlayerId**: 계정 Id(`AccountInfo.Id`)는 DB 안의 키라 서버 안에서만 쓴다. 클라이언트와 로그에는 PlayerId 와 닉네임을 쓴다. PlayerId 의 형식은 Protocol 의 `PlayerIds` 이고 계정을 만들 때 정해 바뀌지 않는다.
 - **`Match` 가 붙은 이름**: 프로토콜에서 온 이름이라 계층과 상관없다. `JoinMatch`, `MatchMode` 는 로비 참가이고, `MatchStarted`, `MatchCancelled`, `MatchAborted`, `MatchRecord` 는 인게임이다.
 - **목록 셋**: `ConnectionRegistry`(열린 연결, 진입), `RoomRegistry`(대기방, 로비. `Matchmaker` 가 가진다), `GameHost`(세션, 인게임).
@@ -61,7 +61,7 @@
 
 1. **경기 상태는 `GameSession` 만 바꾸고, 세션 잠금 안에서 한 번에 하나씩 바꾼다.** 입장, 명령, 시간 초과, 끊김이 동시에 와도 차례로 처리된다. 잠금 안에서는 네트워크를 기다리지 않는다(`IGameClient.Send` 는 큐에 넣기만 한다). 잠금 전체는 3장.
 2. **인게임(`MiniChess.Server.Game`)은 로비와 호스트를 모른다.** 이 라이브러리는 Core 만 참조한다. 연결은 `IGameClient`, 시간은 `TimeProvider` 로만 다룬다. 밖에서는 `GameHost` 와 `GameSeat` 으로만 세션을 다룬다.
-3. **좌석에는 토큰으로만 들어간다.** 토큰을 가진 연결이 그 좌석(팀)의 주인이다. 토큰은 배정받은 사람에게만 보낸다(`GameAssigned`). 방 토큰도 그 자리의 사람에게만 보낸다(`RoomState`). 좌석 토큰, 방 토큰, 게스트 키, 접속 토큰 값은 로그에 남기지 않는다(`SessionToken`, `GameSessionTicket`, `GuestSignUp`, `AccessGrant` 의 `ToString` 은 값을 숨기고, 연결의 메시지 본문 Debug 로그도 이 값들을 가린다). 게스트 키와 접속 토큰은 DB 에도 해시로만 둔다(`Secrets`).
+3. **좌석에는 토큰으로만 들어간다.** 토큰을 가진 연결이 그 좌석(팀)의 주인이다. 토큰은 배정받은 사람에게만 보낸다(`GameAssigned`). 방 토큰도 그 자리의 사람에게만 보낸다(`RoomState`). 좌석 토큰, 방 토큰, 비밀번호, 게스트 키, 접속 토큰 값은 로그에 남기지 않는다(`SessionToken`, `GameSessionTicket`, `GuestSignUp`, `AccessGrant` 의 `ToString` 은 값을 숨기고, 연결의 메시지 본문 Debug 로그도 이 값들을 가린다). 로그인에 실패한 아이디도 남기지 않는다(비밀번호를 아이디 칸에 넣었을 수 있다). 게스트 키와 접속 토큰은 DB 에도 해시로만 둔다(`Secrets`). 비밀번호는 느린 해시(`PasswordHasher`)로만 두고, 페퍼는 DB 에 두지 않는다.
 4. **코어 예외는 경기 무효로 바꾼다.** 경기를 바꾸는 코어 호출은 `Guard` 안에서, 시점(스냅샷, 이벤트) 만들기는 `SendViews` 안에서 한다. 새 진입점을 만들어도 이 둘을 거치게 한다. 무효 처리하면 로그에 재현 기록이 남는다(5장).
 5. **경기를 바꾸는 일은 모두 `MatchRecord.Run` 경로로 실행하고 재현 기록에 넣는다.** 서버가 시간 초과로 대신 하는 일(턴 종료, 무작위 배치)도 그 팀의 명령으로 낸다. 그래서 `Replay` 가 서버와 같은 경기를 만든다.
 6. **각 연결에는 자기 팀 시점만 보낸다.** 스냅샷은 `GetSnapshot(team)`, 이벤트는 `GetVisibleEvents(team, events)` 로 만든다. 무엇을 숨기는지는 Core(`GameVisibility`, `GameProjection`)가 정한다. 상태 갱신의 차이도 그 팀 시점의 스냅샷끼리 잰다(좌석마다 `SnapshotSender`).
@@ -91,7 +91,7 @@
 
 ## 4. 처리 흐름
 
-클라이언트 한 명의 흐름: 계정 API 로 로그인(처음이면 게스트 계정 만들기, 그 뒤에는 게스트 키로 로그인)해 접속 토큰을 받음 → (방 목록 `/rooms` 를 보고 방을 고를 수 있다) → 로비 연결(`/ws`)로 접속 토큰을 내고 대기방에 들어감(`RoomState` 를 받음) → 두 사람이 모두 `Ready` 하면 `GameAssigned`(세션 Id, 내 좌석 토큰)를 받고 로비 연결이 닫힘(서버의 세션 수가 다 찼으면 대기 순번을 받으며 기다림) → 인게임 연결(`/game`)로 `EnterGame` → 두 사람이 다 들어오면 `MatchStarted` 부터 경기 → 끝나면 새 로비 연결로 방 토큰을 내고(`ReturnToRoom`) 같은 방으로 돌아옴.
+클라이언트 한 명의 흐름: 계정 API 로 로그인(처음이면 아이디/비밀번호 계정 만들기, 그 뒤에는 아이디/비밀번호로 로그인. 게스트는 게스트 키)해 접속 토큰을 받음 → (방 목록 `/rooms` 를 보고 방을 고를 수 있다) → 로비 연결(`/ws`)로 접속 토큰을 내고 대기방에 들어감(`RoomState` 를 받음) → 두 사람이 모두 `Ready` 하면 `GameAssigned`(세션 Id, 내 좌석 토큰)를 받고 로비 연결이 닫힘(서버의 세션 수가 다 찼으면 대기 순번을 받으며 기다림) → 인게임 연결(`/game`)로 `EnterGame` → 두 사람이 다 들어오면 `MatchStarted` 부터 경기 → 끝나면 새 로비 연결로 방 토큰을 내고(`ReturnToRoom`) 같은 방으로 돌아옴.
 
 ### 연결 하나 (`ClientEntry`)
 WebSocket 접속 → `PlayerConnection` 으로 감쌈 → 연결 목록에 넣음(`ConnectionRegistry`: `MaxConnections`, `MaxConnectionsPerAddress`) → 첫 메시지 검사(`EntryCheck`: 로비는 `JoinMatch`, 인게임은 `EnterGame`. `HandshakeTimeout` 안에 와야 한다) → `LobbyEntry` 나 `GameEntry` 의 메시지 루프 → 끝나면 보내기 큐에 남은 메시지를 보내고 닫은 뒤 목록에서 뺌.
@@ -115,8 +115,10 @@ WebSocket 접속 → `PlayerConnection` 으로 감쌈 → 연결 목록에 넣�
 - **계정**: 참가하는 사람은 접속 토큰의 계정이다(`LobbyEntry` 가 찾는다). 계정의 닉네임과 PlayerId 가 자리에 남아 세션의 좌석으로 넘어간다(`PlayerProfile`). 방 복귀는 그 자리의 계정(같은 PlayerId)만 할 수 있고, 돌아올 때 계정의 지금 닉네임으로 바뀐다. 같은 계정이 여러 연결로 들어오는 것은 막지 않는다(한 방의 두 자리를 같은 계정이 차지할 수도 있다).
 
 ### 계정 HTTP API (`AccountEndpoints`)
-경로는 Protocol 의 `ProtocolInfo`(`GuestSignUpPath`, `GuestLoginPath`, `ProfilePath`, `NicknamePath`), 요청과 답은 Protocol 의 `Accounts` 타입이다. 세부 규칙은 `AccountEndpoints` 요약 주석이 기준이다.
-- **게스트 계정 만들기**(POST): 닉네임을 검사하고(`Nicknames`) 계정을 만들어 로그인까지 한다. 답에 게스트 키와 접속 토큰이 함께 온다. 주소별 속도 제한(`Server:GuestSignUpsPerAddressPerHour`)이 붙는다.
+경로는 Protocol 의 `ProtocolInfo`(`PasswordSignUpPath`, `PasswordLoginPath`, `GuestSignUpPath`, `GuestLoginPath`, `ProfilePath`, `NicknamePath`), 요청과 답은 Protocol 의 `Accounts` 타입이다. 세부 규칙은 `AccountEndpoints` 요약 주석이 기준이다.
+- **아이디/비밀번호 계정 만들기**(POST): 아이디(`LoginIds`, 다듬어 소문자로)와 비밀번호(`Passwords`)를 검사하고 계정을 만들어 로그인까지 한다. 첫 닉네임은 아이디다. 쓰는 아이디면 `LoginIdTaken`. 주소별 속도 제한(`Server:SignUpsPerAddressPerHour`, 게스트 계정 만들기와 합쳐 센다)이 붙는다.
+- **아이디/비밀번호로 로그인**(POST): 새 접속 토큰을 준다. 없는 아이디와 틀린 비밀번호는 같은 `WrongCredentials` 다. 주소별 속도 제한(`Server:PasswordLoginsPerAddressPerMinute`)이 붙는다.
+- **게스트 계정 만들기**(POST): 닉네임을 검사하고(`Nicknames`) 계정을 만들어 로그인까지 한다. 답에 게스트 키와 접속 토큰이 함께 온다. 아이디/비밀번호 계정 만들기와 같은 속도 제한이 붙는다.
 - **게스트 키로 로그인**(POST): 새 접속 토큰을 준다. 키에 맞는 계정이 없으면 `UnknownGuestKey`.
 - **내 계정**(GET), **닉네임 바꾸기**(PUT): `Authorization: Bearer 접속 토큰` 으로 계정을 찾는다.
 - 실패는 HTTP 상태와 본문 `{ "Code": ... }`(Protocol 의 `AccountErrors`, 상태는 `AccountErrors.StatusOf`)다. 처리 중 예외는 본문 없는 500 이다.
@@ -160,8 +162,11 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 새 거절 사유는 맞는 코드를 골라 보낸다. 맞는 코드가 없으면 Core 에 추가하고(프로토콜 버전을 올린다) Unity 의 클라이언트에 문구를 넣는다.
 
 ### 사용자 DB (MySQL)
-계정, 로그인 수단(게스트 키의 해시), 접속 토큰의 해시를 둔다. 표의 모양은 `UsersDbContext` 요약 주석, 계정과 로그인 규칙은 `AccountService` 요약 주석이 기준이다.
+계정, 로그인 수단(아이디, 게스트 키의 해시), 비밀번호 해시, 접속 토큰의 해시를 둔다. 표의 모양은 `UsersDbContext` 요약 주석, 계정과 로그인 규칙은 `AccountService` 요약 주석이 기준이다.
 - **연결 문자열**: `ConnectionStrings:Users`. 비밀이라 `appsettings.json` 과 저장소에 두지 않는다. 개발 PC 는 서버 프로젝트의 user-secrets(`dotnet user-secrets set "ConnectionStrings:Users" "Server=localhost;Port=3306;Database=minichess;User ID=...;Password=..." --project src/MiniChess.Server`, Development 환경에서만 읽힌다. `StartServer.bat` 은 Development 다), 운영은 환경 변수 `ConnectionStrings__Users` 에 넣는다.
+- **비밀번호 페퍼**: `PasswordPeppers:<번호>` = 32바이트 이상 난수의 base64. 연결 문자열처럼 비밀이라 `appsettings.json`, 저장소, DB 에 두지 않는다. 개발 PC 는 user-secrets(`dotnet user-secrets set "PasswordPeppers:1" "<base64>" --project src/MiniChess.Server`. 값은 화면에 출력하지 않고 만든다), 운영은 환경 변수 `PasswordPeppers__1` 에 넣는다. 없거나 짧으면 서버가 시작하지 않는다.
+  - 새 해시는 가장 큰 번호의 페퍼를 쓰고, 해시마다 쓴 번호가 DB 에 남는다. 페퍼를 바꿀 때는 새 번호를 더한다(옛 번호는 지우지 않는다). 옛 번호의 계정은 다음 로그인 때 새 번호로 다시 저장된다. 쓴 번호를 지우거나 값을 바꾸면 그 계정들은 로그인하지 못한다(로그인이 500 과 오류 로그로 드러난다).
+  - 서버마다(개발 PC, 운영) 페퍼가 다르므로 DB 를 다른 서버로 옮기면 페퍼도 같이 옮긴다.
 - **시작할 때**: `UsersMigration` 이 웹 서버가 열리기 전에 DB 를 최신 마이그레이션까지 올린다(DB 가 없으면 만든다). 연결 문자열이 없거나 연결하지 못하면 서버가 시작하지 않는다. `StartServer.bat` 은 서버를 켜기 전에 MySQL 의 Windows 서비스(파일 안의 `MYSQL_SERVICE`)가 도는지 보고, 꺼져 있으면 켠다(관리자 권한이 필요하다).
 - **새 개발 PC**: MySQL(8.0 이상)에 DB 와 전용 계정을 만들고(아래), 위 user-secrets 를 넣는다. 테스트는 실행마다 `minichess_test_` 로 시작하는 DB 를 만들고 지우므로 그 이름에도 권한을 준다.
   ```sql
@@ -188,8 +193,9 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `Server:MaxConnections` | 전체 연결 수 상한(로비와 인게임 연결 모두) | `ServerOptions` |
 | `Server:MaxConnectionsPerAddress` | 주소(IP)별 연결 수 상한 | `ServerOptions` |
 | `Server:TrustedProxies` | 믿을 리버스 프록시(위 "리버스 프록시 뒤에 배포할 때"). 형식이 틀리면 서버가 시작하지 않는다 | `ServerOptions` |
-| `Server:GuestSignUpsPerAddressPerHour` | 한 주소(IP)에서 한 시간에 만들 수 있는 게스트 계정 수. 1 보다 작으면 서버가 시작하지 않는다. 같은 공유기, PC방, 통신사 NAT 뒤의 여러 명이 한 주소로 보이므로 출시 전에 실제 사용에 맞게 다시 정한다 | `ServerOptions` |
-| `Users:AccessTokenLifetime` | 접속 토큰을 쓸 수 있는 시간. 지나면 클라이언트가 게스트 키로 다시 로그인한다 | `UsersOptions` |
+| `Server:SignUpsPerAddressPerHour` | 한 주소(IP)에서 한 시간에 만들 수 있는 계정 수(아이디/비밀번호와 게스트를 합쳐 센다). 1 보다 작으면 서버가 시작하지 않는다. 같은 공유기, PC방, 통신사 NAT 뒤의 여러 명이 한 주소로 보이므로 출시 전에 실제 사용에 맞게 다시 정한다 | `ServerOptions` |
+| `Server:PasswordLoginsPerAddressPerMinute` | 한 주소(IP)에서 1분에 할 수 있는 아이디/비밀번호 로그인 수(성공 포함. 비밀번호 대입 방지). 1 보다 작으면 서버가 시작하지 않는다. 같은 주소 뒤의 여러 명도 함께 세므로 출시 전에 다시 정한다 | `ServerOptions` |
+| `Users:AccessTokenLifetime` | 접속 토큰을 쓸 수 있는 시간. 지나면 클라이언트가 다시 로그인한다 | `UsersOptions` |
 | `Log:Folder` | 로그 파일 폴더(하루 한 파일). 비우면 파일 로그를 쓰지 않는다 | `LogOptions` |
 | `Log:RetainedFiles` | 남겨 둘 로그 파일 수 | `LogOptions` |
 
@@ -209,7 +215,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 - 로그는 콘솔과 파일(`Log:Folder`)에 같은 수준으로 남는다. 파일은 백그라운드로 써서 잠금 안의 로그가 디스크를 기다리지 않는다(밀린 로그가 넘치면 버린다). 콘솔(특히 Windows)은 느리므로 운영에서 부하가 크면 `Logging:Console:LogLevel:Default` 를 `Warning` 으로 올리고 파일을 본다.
 - 한 줄 로그에 연결, 방(만들기, 들어가기, 나가기, 복귀), 경기 배정, 세션(생성, 입장, 명령 결과, 시간 초과, 종료), 서버 종료가 남는다. 세션 수가 다 차 세션을 만들지 못할 때(`Session refused`, `... no session is free`)와 연결을 거절할 때(`rejected: {코드} ({이유})`)는 경고다.
-- 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다(좌석 토큰, 방 토큰, 접속 토큰 값은 가려진다). 참가, 방, 세션 생성과 입장 줄과 계정 API 의 줄(계정 만들기, 로그인, 닉네임 바꾸기)에는 플레이어가 `닉네임#PlayerId` 로 남는다(둘 다 공개 값). 게스트 키와 접속 토큰은 어디에도 남기지 않는다.
+- 메시지 본문까지 보려면 `appsettings` 의 `Logging:LogLevel` 에 `"MiniChess.Server.Connections": "Debug"` 를 넣는다(좌석 토큰, 방 토큰, 접속 토큰 값은 가려진다). 참가, 방, 세션 생성과 입장 줄과 계정 API 의 줄(계정 만들기, 로그인, 닉네임 바꾸기)에는 플레이어가 `닉네임#PlayerId` 로 남는다(둘 다 공개 값). 비밀번호 로그인 실패는 주소만 남긴다. 비밀번호, 게스트 키, 접속 토큰은 어디에도 남기지 않는다.
 - 무효 처리하면 오류 로그에 `seed=... replay={...}` 가 남는다. `replay` 값을 `MatchRecord.Replay(json, GameSessionOptions.CreateGame)`(기본 `OnlineMatch.Create`)에 넣으면 같은 경기를 같은 순서로 다시 진행해 같은 예외를 낸다. 테스트로 옮겨 원인을 찾는다(`GameSessionTests.CoreException_AbortsTheMatch_AndLogsAReplayThatReproducesIt` 참고).
 
 ## 6. 테스트 지도
@@ -227,7 +233,8 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 | 파일 | 보는 것 |
 |---|---|
-| `AccountServiceTests` | 게스트 계정 만들기, 게스트 키로 로그인, 접속 토큰으로 찾기와 만료, 만료된 토큰 지우기, 닉네임 규칙과 바꾸기, 비밀 값은 해시로만 저장 |
+| `PasswordHasherTests` | 비밀번호 해시(DB 없음): 해시마다 새 솔트, 페퍼가 다르면 맞지 않음, 저장한 페퍼 번호와 반복 횟수로 확인, 다시 해시할 조건, 페퍼 검사 |
+| `AccountServiceTests` | 아이디/비밀번호 계정 만들기(해시만 저장, 쓰는 아이디, 동시에 같은 아이디), 비밀번호 로그인(틀린 비밀번호, 페퍼, 페퍼를 바꾼 뒤 다시 해시), 게스트 계정 만들기, 게스트 키로 로그인, 접속 토큰으로 찾기와 만료, 만료된 토큰 지우기, 닉네임 규칙과 바꾸기, 비밀 값은 해시로만 저장 |
 | `MigrationTests` | 모델을 바꾸고 마이그레이션을 만들지 않았는지(DB 없이 돈다) |
 
 `tests/MiniChess.Server.Tests/`: 서버 프로젝트의 테스트.
@@ -240,7 +247,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `CommentRuleTests` | 소스 파일 읽기 | 주석 규칙(9장) 중 기계적으로 찾을 수 있는 것 |
 | `ClientEntryTests` | WebSocket | 연결 수 제한, 첫 메시지 제한 시간, 프록시가 보낸 클라이언트 주소, `/status`, `/rooms` 와 CORS |
 | `LobbyTests` | WebSocket | 참가 검사(로그인 포함), 접속 토큰의 계정으로 입장, 대기방 입장과 준비, 경기 배정, 가득 찬 서버 |
-| `AccountEndpointsTests` | HTTP, 가짜 계정 | 계정 API: 게스트 계정 만들기와 로그인, 내 계정, 닉네임 바꾸기, 실패 코드와 HTTP 상태, 주소별 속도 제한, CORS, 캐시 금지 |
+| `AccountEndpointsTests` | HTTP, 가짜 계정 | 계정 API: 아이디/비밀번호와 게스트의 계정 만들기와 로그인, 내 계정, 닉네임 바꾸기, 실패 코드와 HTTP 상태, 주소별 속도 제한(계정 만들기, 비밀번호 로그인), 페퍼가 없으면 시작하지 않음, CORS, 캐시 금지 |
 | `GameEntryTests` | WebSocket | 토큰으로 인게임 입장 |
 | `MatchFlowTests` | WebSocket | 대기방 → 인게임 → 복귀와 다음 경기, 요청 번호, 숨김 규칙, 잘못된 입력, 무응답, 끊김과 재접속, 서버 종료 |
 
@@ -271,7 +278,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 ### 계정 API 추가와 변경
 - 경로, 요청과 답의 형식, 실패 코드는 Core 의 Protocol(`ProtocolInfo`, `Accounts`)에 둔다. 바꾸면 Core 를 먼저 고친다(위 "Core 갱신", 프로토콜 버전을 올린다).
-- 끝점은 `AccountEndpoints`, 계정 일은 `IAccounts`(구현 `AccountService`)에 둔다. 다른 로그인 수단은 수단마다 경로를 따로 두고 같은 계정에 로그인 수단(`AuthIdentity`)을 더하는 메서드로 붙인다. DB 를 부르는 일은 서버의 잠금 안에서 하지 않는다.
+- 끝점은 `AccountEndpoints`, 계정 일은 `IAccounts`(구현 `AccountService`)에 둔다. 다른 로그인 수단(소셜)은 수단마다 경로를 따로 두고 같은 계정에 로그인 수단(`AuthIdentity`)을 더하는 메서드로 붙인다(아이디/비밀번호가 그 예다). DB 를 부르는 일은 서버의 잠금 안에서 하지 않는다.
 - `AccountEndpointsTests`(가짜 계정)와 `AccountServiceTests`(실제 DB)에 테스트를 넣고, `Support/FakeAccounts` 가 같은 동작을 흉내 내게 고친다.
 
 ### DB 스키마 변경
