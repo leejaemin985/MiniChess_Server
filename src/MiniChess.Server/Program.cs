@@ -110,7 +110,8 @@ AccountEndpoints.Map(app);
 
 // 클라이언트 접속 지점(WebSocket). 메시지 형식은 MiniChess.Protocol.ProtocolJson 참고. 연결 하나의 처리는 ClientEntry 가 맡는다.
 // 로비 연결: 대기방 참가(JoinMatch)와 준비. 두 사람이 모두 준비하면 경기 배정(GameAssigned)을 보내고 닫는다. 경기가 끝나면 새 로비 연결로 방에 돌아온다.
-MapClientSocket("/ws", (entry, socket, address, cancellation) => entry.RunLobbyAsync(socket, address, cancellation));
+// 경로는 ProtocolInfo.LobbyPath(클라이언트의 서버 주소 경로와 같다).
+MapClientSocket("/" + ProtocolInfo.LobbyPath,(entry, socket, address, cancellation) => entry.RunLobbyAsync(socket, address, cancellation));
 // 인게임 연결: 배정받은 세션 Id 와 좌석 토큰으로 입장(EnterGame)해 경기를 한다. 경로는 로비 주소에 대한 상대 경로(ProtocolInfo.GamePath).
 MapClientSocket("/" + ProtocolInfo.GamePath, (entry, socket, address, cancellation) => entry.RunGameAsync(socket, address, cancellation));
 
