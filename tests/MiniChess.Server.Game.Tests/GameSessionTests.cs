@@ -408,6 +408,105 @@ public class GameSessionTests
 
     #endregion
 
+    #region Logged in elsewhere
+
+    // 좌석의 계정이 다른 곳에서 로그인하면 앞 연결은 LoggedInElsewhere 를 받고 닫히며, 상대에게는 끊김처럼 보인다(재접속 유예).
+    // 앞 토큰으로는 다시 들어올 수 없고, 새 로그인이 받은 지금 토큰으로 들어오면 그때의 상태로 이어서 한다. 앞 연결이 늦게 나가도 아무 일 없다.
+    [Fact]
+    public async Task SignOut_InBattle_ClosesTheOldConnection_AndTheNewLoginTakesTheSeat()
+    {
+        TestSession session = TestSession.Started();
+        await session.PlaceBothAsync();
+
+        TimeSpan? left = session.Host.SignOut(TestSession.Player1.PlayerId);
+
+        Assert.Equal(session.Options.ReconnectGrace, left);
+        Assert.Equal(ConnectionErrors.LoggedInElsewhere, session.P1.Last<ErrorMessage>().Code);
+        Assert.Equal("logged in elsewhere", session.P1.ClosedWith);
+        Assert.False(Assert.IsType<OpponentConnectionMessage>(session.P2.Received[^1]).Connected);
+        Assert.Equal("wrong token", Denied(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token, new FakeClient("old-again"))));
+
+        SeatTicket ticket = session.Host.SeatOf(TestSession.Player1.PlayerId)!;
+        Assert.Equal(session.Ticket.SessionId, ticket.SessionId);
+        var taken = new FakeClient("p1-new-device");
+        Assert.True(session.Host.Enter(ticket.SessionId, ticket.Token, taken).IsEntered);
+        Assert.Equal(Team.Player1, Assert.IsType<MatchStartedMessage>(Assert.Single(taken.Received)).YourTeam);
+        Assert.True(Assert.IsType<OpponentConnectionMessage>(session.P2.Received[^1]).Connected);
+
+        int seenByOpponent = session.P2.Received.Count;
+        await session.SeatOf(Team.Player1).LeaveAsync();
+        session.Time.Advance(session.Options.ReconnectGrace);
+        Assert.Equal(seenByOpponent, session.P2.Received.Count);
+        Assert.Null(taken.ClosedWith);
+    }
+
+    // 이미 끊겨 재접속을 기다리던 좌석이면 연결을 닫을 것은 없고 토큰만 바뀐다. 유예는 다시 재지 않고 남은 시간을 돌려준다.
+    [Fact]
+    public async Task SignOut_WhileAway_KeepsTheGraceRunning()
+    {
+        TestSession session = TestSession.Started();
+        await session.PlaceBothAsync();
+        await session.SeatOf(Team.Player1).LeaveAsync();
+        session.Time.Advance(TimeSpan.FromSeconds(5));
+        int seenByOpponent = session.P2.Received.Count;
+
+        TimeSpan? left = session.Host.SignOut(TestSession.Player1.PlayerId);
+
+        Assert.Equal(session.Options.ReconnectGrace - TimeSpan.FromSeconds(5), left);
+        Assert.Empty(session.P1.Received.OfType<ErrorMessage>());
+        Assert.Equal(seenByOpponent, session.P2.Received.Count);
+        Assert.False(session.Host.Enter(session.Ticket.SessionId, session.Ticket.Player1Token, new FakeClient("old-again")).IsEntered);
+
+        session.Time.Advance(left!.Value);
+        Assert.Equal(Team.Player2, session.P2.Events<GameEndedEvent>().Single().Winner);
+        Assert.Null(session.Host.SeatOf(TestSession.Player1.PlayerId));
+    }
+
+    // 상대가 들어오기 전이면 좌석만 비우고, 남은 시간은 입장 시간의 남은 시간이다. 새 로그인이 들어오면 경기가 시작된다.
+    [Fact]
+    public void SignOut_BeforeTheStart_LeavesTheEnterTime()
+    {
+        var session = new TestSession();
+        session.Enter(Team.Player1, session.P1);
+        session.Time.Advance(TimeSpan.FromSeconds(5));
+
+        TimeSpan? left = session.Host.SignOut(TestSession.Player1.PlayerId);
+
+        Assert.Equal(session.Options.EnterTimeout - TimeSpan.FromSeconds(5), left);
+        Assert.Equal(ConnectionErrors.LoggedInElsewhere, session.P1.Last<ErrorMessage>().Code);
+        var taken = new FakeClient("p1-new-device");
+        Assert.True(session.Host.Enter(session.Ticket.SessionId, session.Host.SeatOf(TestSession.Player1.PlayerId)!.Token, taken).IsEntered);
+        session.Enter(Team.Player2, session.P2);
+        Assert.Equal(Team.Player1, taken.Last<MatchStartedMessage>().YourTeam);
+    }
+
+    // 경기가 없는 계정이면 아무것도 바꾸지 않는다.
+    [Fact]
+    public void SignOut_OfAnAccountWithoutAMatch_ChangesNothing()
+    {
+        TestSession session = TestSession.Started();
+
+        Assert.Null(session.Host.SignOut("ZZZZZZZZ"));
+        Assert.Null(session.Host.SeatOf("ZZZZZZZZ"));
+        Assert.Null(session.P1.ClosedWith);
+        Assert.Equal(session.Ticket.Player1Token, session.Host.SeatOf(TestSession.Player1.PlayerId)!.Token);
+    }
+
+    // 재접속 유예가 0 이면 끊기는 즉시 끝나므로 이어받을 경기가 없다(null).
+    [Fact]
+    public async Task SignOut_WithoutAReconnectGrace_EndsTheMatch()
+    {
+        TestSession session = TestSession.Started(options => options.ReconnectGrace = TimeSpan.Zero);
+        await session.PlaceBothAsync();
+
+        Assert.Null(session.Host.SignOut(TestSession.Player1.PlayerId));
+
+        Assert.Equal(Team.Player2, session.P2.Events<GameEndedEvent>().Single().Winner);
+        Assert.Equal(0, session.Host.Count);
+    }
+
+    #endregion
+
     #region Core errors
 
     // 코어가 명령 처리 중 예외를 던지면 경기를 무효 처리하고 양쪽에 알린다.

@@ -6,6 +6,7 @@ namespace MiniChess.Server.Game;
 
 /// <summary>
 /// 서버에서 도는 인게임 세션 목록. 세션을 만들어 좌석 토큰을 내주고(TryCreate), 토큰을 가지고 들어오는 연결을 그 세션 좌석에 앉힌다(Enter).
+/// 계정이 다른 곳에서 로그인하면 그 계정의 좌석에서 앞 연결을 내보내고(SignOut), 새 로그인에 지금 좌석 토큰을 내준다(SeatOf).
 /// 세션은 끝나면 스스로 목록에서 빠지고 SessionEnded 로 알린다. 동시에 둘 수 있는 세션 수는 GameHostOptions.MaxSessions 까지다.
 /// 서버를 끌 때(Shutdown) 남은 세션을 모두 승자 없이 끝낸다. 누가 세션을 만드는지(로비, 테스트)는 모른다. 여러 스레드에서 같이 불러도 된다.
 /// </summary>
@@ -78,6 +79,38 @@ public sealed class GameHost
             return EnterResult.Denied("unknown session");
 
         return session.Enter(token, client);
+    }
+
+    /// <summary>
+    /// 그 계정(PlayerId)이 다른 곳에서 로그인했다(한 계정은 한 곳에서만). 그 계정이 앉은 세션마다 좌석 토큰을 새로 만들고
+    /// 앉아 있던 연결을 LoggedInElsewhere 로 닫는다(GameSession.SignOut). 진행 중인 경기가 남았으면 그 좌석에 들어와야 하는 남은 시간
+    /// (여러 경기면 가장 짧은 것), 없으면 null. 세션의 잠금을 잡으므로 대기방 잠금 안에서 부르지 않는다.
+    /// </summary>
+    public TimeSpan? SignOut(string playerId)
+    {
+        TimeSpan? shortest = null;
+        foreach (GameSession session in _sessions.Values)
+        {
+            if (session.SignOut(playerId) is { } left && (shortest == null || left < shortest))
+                shortest = left;
+        }
+
+        return shortest;
+    }
+
+    /// <summary>
+    /// 그 계정(PlayerId)이 앉은 진행 중인 경기의 세션 Id 와 지금 좌석 토큰(경기 다시 들어가기). 없으면 null.
+    /// 한 계정이 여러 경기에 앉았으면(정상 클라이언트로는 생기지 않는다) 그중 하나다. 세션의 잠금을 잡으므로 대기방 잠금 안에서 부르지 않는다.
+    /// </summary>
+    public SeatTicket? SeatOf(string playerId)
+    {
+        foreach (GameSession session in _sessions.Values)
+        {
+            if (session.TokenOfPlayer(playerId) is { } token)
+                return new SeatTicket(session.Id, token);
+        }
+
+        return null;
     }
 
     /// <summary>

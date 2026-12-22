@@ -32,6 +32,8 @@ internal enum GameSessionState
 ///     (전투 중이면 남은 쪽 승리, 배치 단계면 승자 없음). 유예 안에 같은 토큰으로 들어오면 그 좌석에 다시 앉히고 지금 상태를 보낸다.
 ///     상대에게는 끊김(남은 유예)과 돌아옴을 알린다. 끊긴 동안에도 턴 시간은 흐른다(일부러 끊어 시간을 끌지 못하게).
 ///   - 같은 토큰의 새 연결은 좌석에 남은 앞 연결을 넘겨받는다(망이 바뀌면 서버가 앞 연결을 끊긴 것으로 보기까지 시간이 걸린다).
+///   - 다른 곳에서 로그인(SignOut): 좌석의 계정이 다른 곳에서 로그인하면 그 좌석의 토큰을 새로 만들고(앞 기기의 토큰으로는 다시 들어올 수 없다)
+///     앉아 있던 연결을 LoggedInElsewhere 로 닫는다. 그 뒤는 끊김과 같다(경기 중이면 재접속 유예). 새 로그인은 새 토큰(TokenOfPlayer)으로 들어와 이어서 한다.
 ///   - 턴 시간 초과: 그 팀 대신 턴 종료 명령을 낸다. 배치 시간 초과: 아직 배치하지 않은 팀 대신 무작위 배치 명령을 낸다(OnlineMatch.RandomPlacement).
 ///   - 코어 예외: 상태가 처리 도중에 멈췄을 수 있으므로 경기를 무효 처리하고(승자 없음) 양쪽에 종료 이벤트와 이유(ConnectionErrors.MatchAborted)를 알린다.
 ///     경기를 바꾸는 코어 호출은 Guard 안에서, 시점(스냅샷, 이벤트) 만들기는 SendViews 안에서 하며, 둘 다 예외를 무효 처리로 바꾼다.
@@ -47,7 +49,9 @@ internal sealed class GameSession
     private sealed class Seat
     {
         public required Team Team { get; init; }
-        public required SessionToken Token { get; init; }
+
+        /// <summary>이 좌석에 들어올 권한. 좌석의 계정이 다른 곳에서 로그인하면 새로 만든다(SignOut).</summary>
+        public required SessionToken Token { get; set; }
 
         /// <summary>이 좌석에 앉을 플레이어. 세션을 만들 때 정해지고 바뀌지 않는다(재접속해도 같다).</summary>
         public required PlayerProfile Player { get; init; }
@@ -100,6 +104,9 @@ internal sealed class GameSession
     private ITimer? _turnTimer;
     private ITimer? _enterTimer;
 
+    /// <summary>두 좌석이 모두 들어와야 하는 마감 시각(세션을 만들 때 정한다). 입장 대기 중에 비운 좌석의 남은 시간에 쓴다.</summary>
+    private readonly DateTimeOffset _enterDeadline;
+
     public GameSession(
         string id, PlayerProfile player1, PlayerProfile player2, GameSessionOptions options, TimeProvider time, ILogger logger, Action<GameSession> onEnded)
     {
@@ -119,6 +126,7 @@ internal sealed class GameSession
         _game = options.CreateGame(seed);
         _placementRandom = new SeededRandomSource(GameRandom.NewSeed());
         _record = new MatchRecord(seed);
+        _enterDeadline = time.GetUtcNow() + options.EnterTimeout;
         _enterTimer = time.CreateTimer(_ => Fire(OnEnterTimeoutAsync, "enter timeout"), null, options.EnterTimeout, Timeout.InfiniteTimeSpan);
         _logger.LogInformation("Session {Session} created: seed={Seed}, {Player1} vs {Player2}", Id, seed, player1, player2);
     }
@@ -128,6 +136,60 @@ internal sealed class GameSession
     public GameSessionState State => _state;
 
     public string TokenOf(Team team) => _seats.Single(seat => seat.Team == team).Token.Value;
+
+    /// <summary>
+    /// 그 계정(PlayerId)의 좌석에 들어갈 지금 토큰(경기 다시 들어가기). 그 계정의 좌석이 없거나 끝난 세션이면 null.
+    /// 같은 계정이 두 좌석에 앉은 세션(정상 클라이언트로는 생기지 않는다)이면 첫 좌석의 것이다.
+    /// </summary>
+    public string? TokenOfPlayer(string playerId)
+    {
+        _lock.Wait();
+        try
+        {
+            return _state == GameSessionState.Ended ? null : _seats.FirstOrDefault(seat => seat.Player.PlayerId == playerId)?.Token.Value;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    /// <summary>
+    /// 그 계정(PlayerId)이 다른 곳에서 로그인했다. 그 계정의 좌석마다 토큰을 새로 만들어 앞 기기의 토큰을 무효로 하고,
+    /// 앉아 있던 연결에는 LoggedInElsewhere 를 알리고 닫는다. 그 뒤는 끊김과 같다(경기 중이면 재접속 유예, 유예가 0 이면 바로 끊김으로 끝남).
+    /// 이미 끊겨 재접속을 기다리던 좌석은 유예를 다시 재지 않는다.
+    /// 그 좌석에 들어와야 하는 남은 시간(경기 중이면 재접속 유예, 입장 대기 중이면 입장 시간. 좌석이 둘이면 짧은 쪽)을 돌려준다.
+    /// 그 계정의 좌석이 없거나 세션이 끝났으면(끝나게 되었으면) null.
+    /// </summary>
+    public TimeSpan? SignOut(string playerId)
+    {
+        _lock.Wait();
+        try
+        {
+            Seat[] seats = _seats.Where(seat => seat.Player.PlayerId == playerId).ToArray();
+            if (seats.Length == 0 || _state == GameSessionState.Ended)
+                return null;
+
+            foreach (Seat seat in seats)
+            {
+                seat.Token = SessionToken.New();
+                if (seat.Client is not { } previous)
+                    continue;
+
+                _logger.LogInformation("Session {Session}: {Client} signed out of {Team}: logged in elsewhere", Id, previous.Id, seat.Team);
+                previous.Send(new ErrorMessage { Code = ConnectionErrors.LoggedInElsewhere });
+                previous.Close("logged in elsewhere");
+                Vacate(seat);
+            }
+
+            EndIfOver();
+            return _state == GameSessionState.Ended ? null : seats.Min(TimeLeftOf);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
 
     /// <summary>
     /// 토큰의 좌석에 연결을 앉힌다. 두 좌석이 다 차면 경기를 시작한다. 경기 중이면(재접속) 그 연결에 지금 상태를 보낸다.
@@ -265,26 +327,39 @@ internal sealed class GameSession
             if (seat == null || _state == GameSessionState.Ended)
                 return;
 
-            seat.Client = null;
             if (_state == GameSessionState.WaitingForPlayers)
-            {
                 _logger.LogInformation("Session {Session}: {Client} left before the start", Id, from.Id);
-                return;
-            }
-
-            if (_options.ReconnectGrace > TimeSpan.Zero)
-            {
-                WaitForReconnect(seat);
-                return;
-            }
-
-            EndByDisconnect(seat);
+            Vacate(seat);
             EndIfOver();
         }
         finally
         {
             _lock.Release();
         }
+    }
+
+    /// <summary>
+    /// 좌석의 연결이 떠났다(잠금 안에서. 끊김, 다른 곳에서 로그인). 경기 전이면 좌석만 비운다(다시 들어올 수 있다).
+    /// 경기 중이면 재접속을 기다리거나(유예가 있을 때) 바로 끊김으로 끝낸다(부른 쪽이 EndIfOver 를 부른다).
+    /// </summary>
+    private void Vacate(Seat seat)
+    {
+        seat.Client = null;
+        if (_state != GameSessionState.Running)
+            return;
+
+        if (_options.ReconnectGrace > TimeSpan.Zero)
+            WaitForReconnect(seat);
+        else
+            EndByDisconnect(seat);
+    }
+
+    /// <summary>비어 있는 좌석에 들어와야 하는 남은 시간(잠금 안에서): 경기 중이면 재접속 유예의 남은 시간, 입장 대기 중이면 입장 시간의 남은 시간.</summary>
+    private TimeSpan TimeLeftOf(Seat seat)
+    {
+        DateTimeOffset deadline = _state == GameSessionState.Running ? seat.ReconnectDeadline : _enterDeadline;
+        TimeSpan left = deadline - _time.GetUtcNow();
+        return left > TimeSpan.Zero ? left : TimeSpan.Zero;
     }
 
     /// <summary>

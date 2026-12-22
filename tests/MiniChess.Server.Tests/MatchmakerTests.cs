@@ -255,6 +255,48 @@ public class MatchmakerTests
         Assert.Null(Back(new FakeClient("first-back"), StateOf(first)));
     }
 
+    // 경기 다시 들어가기는 그 계정이 앉은 진행 중인 경기의 방 자리에 붙어 방 상태(같은 방, 같은 방 토큰)를 받고, 이어서 지금 좌석 토큰으로 경기 배정을 받은 뒤 닫힌다.
+    // 다른 곳에서 로그인해 좌석 토큰이 바뀌었으면 바뀐 토큰이다. 자리의 닉네임은 계정의 지금 닉네임이 되고, 경기 뒤에는 받은 방 토큰으로 돌아온다.
+    [Fact]
+    public void Rejoin_SendsTheRoomAndTheCurrentSeatOfTheMatchInProgress()
+    {
+        var (first, second) = FillARoom();
+        ReadyBoth(_matchmaker, first, second);
+        GameAssignedMessage assigned = first.Last<GameAssignedMessage>();
+        _games.SignOut(first.Id);
+
+        var rejoined = new FakeClient("first-new-device");
+        Assert.Null(_matchmaker.Join(rejoined, new JoinMatchMessage { Mode = MatchMode.Rejoin }, new PlayerProfile("새이름", first.Id)));
+
+        RoomStateMessage room = Assert.IsType<RoomStateMessage>(rejoined.Received[0]);
+        Assert.Equal((StateOf(first).RoomId, StateOf(first).RoomToken, 0, "새이름"), (room.RoomId, room.RoomToken, room.YourIndex, room.Members[0].Nickname));
+        GameAssignedMessage again = Assert.IsType<GameAssignedMessage>(rejoined.Received[1]);
+        Assert.Equal(assigned.SessionId, again.SessionId);
+        Assert.NotEqual(assigned.SessionToken, again.SessionToken);
+        Assert.Equal("game assigned", rejoined.ClosedWith);
+        Assert.IsType<GameAssignedMessage>(second.Received[^1]);
+        Assert.Equal(Team.Player1, SeatOf(rejoined));
+
+        _matchmaker.Leave(rejoined);
+        _time.Advance(new GameSessionOptions().EnterTimeout);
+        Assert.Null(Back(new FakeClient("first-after"), room));
+    }
+
+    // 진행 중인 경기가 없으면(처음부터 없음, 이미 끝남) RoomNotFound 로 거절하고 아무 방에도 넣지 않는다.
+    [Fact]
+    public void Rejoin_WithoutAMatchInProgress_IsRefused()
+    {
+        var lone = new FakeClient("lone");
+        Assert.Equal(ConnectionErrors.RoomNotFound, Join(lone, MatchMode.Rejoin)?.Code);
+        Assert.Equal(0, _matchmaker.RoomCount);
+
+        var (first, _) = StartAndEndAGame();
+        var late = new FakeClient(first.Id);
+        Assert.Equal(ConnectionErrors.RoomNotFound, Join(late, MatchMode.Rejoin)?.Code);
+        Assert.Empty(late.Received);
+        Assert.Null(Back(new FakeClient("first-back"), StateOf(first)));
+    }
+
     // 방 목록은 들어갈 수 있는 방이 먼저, 그 안에서는 오래된 방이 먼저이고 방마다 Id, 인원, 상태만 싣는다. 상한을 넘는 방은 싣지 않는다.
     [Fact]
     public void RoomList_PutsEnterableRoomsFirst_OldestFirst_UpToTheLimit()

@@ -15,8 +15,10 @@ namespace MiniChess.Server.Lobby;
 ///     방 상태로 순번을 받는다. 다른 세션이 끝나면 맨 앞부터 시작한다. 준비를 풀거나 나가면 대기열에서 빠지고 뒤의 방들의 순번이 당겨진다.
 ///     기다리는 시간에 제한은 없고 아무도 거절하지 않는다.
 ///   - 경기가 끝나면(GameHost.SessionEnded, 취소 포함) 자리 주인이 방 토큰으로 돌아온다(ReturnToRoom). LobbyOptions.ReturnTimeout 안에 돌아오지 않은 자리는 비운다.
+///   - 경기 다시 들어가기(Rejoin): 그 계정이 앉은 진행 중인 경기(GameHost.SeatOf)의 방 자리에 붙여 방 상태(방 토큰)를 보내고, 이어서 지금 좌석 토큰으로 경기 배정을 보낸다.
 ///   - 방에 있는 연결이 끊기면 그 자리를 비운다(대기방에는 재접속 유예가 없다). 자리가 모두 빠진 방은 사라진다.
 ///   - 한 계정은 한 곳에서만 로그인한다. 같은 계정이 다른 곳에서 로그인하면 방에 붙어 있던 그 계정의 연결을 LoggedInElsewhere 로 닫고 자리를 비운다(SignOut).
+///     경기 중인 자리는 그대로 두고, 새 로그인이 경기 다시 들어가기로 이어받는다.
 ///   - 방 목록(ListRooms)은 방마다 Id, 인원, 상태만 내준다. 고른 방에는 방 입장으로 들어온다.
 /// 모든 처리를 잠금 하나로 차례로 한다. 잠금 안에서는 세션 생성과 보내기 큐에 넣기만 하고 네트워크를 기다리지 않는다.
 /// 경기 종료 알림은 끝나는 세션의 잠금 안에서 오므로, 잠금 순서는 세션 → 이 잠금 → GameHost 다(이 잠금 안에서 세션을 부르지 않는다).
@@ -76,11 +78,13 @@ public sealed class Matchmaker
     }
 
     /// <summary>
-    /// 참가 메시지의 방식대로 player 를 방에 넣는다(방 복귀면 그 자리에 다시 붙인다). 들어갈 수 없으면 거절 사유를 돌려준다(방에 넣지 않는다).
+    /// 참가 메시지의 방식대로 player 를 방에 넣는다(방 복귀면 그 자리에 다시 붙이고, 경기 다시 들어가기면 그 경기를 배정한다). 들어갈 수 없으면 거절 사유를 돌려준다(방에 넣지 않는다).
     /// player 는 로그인한 계정이다(접속 토큰 확인은 부르는 쪽이 잠금 밖에서 한다). 방 Id 는 대소문자를 무시한다.
     /// </summary>
     public Refusal? Join(IGameClient client, JoinMatchMessage join, PlayerProfile player)
     {
+        // 진행 중인 경기의 좌석 찾기는 세션 잠금을 잡으므로 이 잠금 밖에서 한다(잠금 순서는 세션 → 이 잠금).
+        SeatTicket? ongoing = join.Mode == MatchMode.Rejoin ? _games.SeatOf(player.PlayerId) : null;
         lock (_gate)
         {
             if (_stopping)
@@ -112,6 +116,9 @@ public sealed class Matchmaker
 
                 case MatchMode.ReturnToRoom:
                     return Return(client, join, player);
+
+                case MatchMode.Rejoin:
+                    return Rejoin(client, ongoing, player);
 
                 default:
                     return new Refusal(ConnectionErrors.UpdateRequired, $"unknown match mode {join.Mode}");
@@ -166,7 +173,8 @@ public sealed class Matchmaker
 
     /// <summary>
     /// 그 계정(PlayerId)이 다른 곳에서 로그인했다(한 계정은 한 곳에서만). 방에 붙어 있는 그 계정의 로비 연결에 LoggedInElsewhere 를 알리고 닫으며 자리를 비운다.
-    /// 경기 중이라 로비 연결이 없는 자리는 그대로 둔다(경기 뒤 돌아올 때 무효가 된 접속 토큰으로 거절되고, 복귀 시간이 지나면 비워진다).
+    /// 경기 중이라 로비 연결이 없는 자리는 그대로 둔다(경기 연결은 GameHost.SignOut 이 닫고, 새 로그인이 경기 다시 들어가기로 이 자리를 이어받는다.
+    /// 이어받지 않으면 앞 기기는 무효가 된 접속 토큰으로 돌아오지 못하고, 경기 뒤 복귀 시간이 지나면 비워진다).
     /// </summary>
     public void SignOut(string playerId)
     {
@@ -260,6 +268,32 @@ public sealed class Matchmaker
         previous?.Close("replaced by a new connection");
         _logger.LogInformation("{Client} ({Player}) returned to room {Room}", client.Id, seat.Player, room.Id);
         SendState(room);
+        return null;
+    }
+
+    /// <summary>
+    /// 경기 다시 들어가기(_gate 안에서): 그 계정이 앉은 진행 중인 경기(ongoing, 잠금 밖에서 찾음)의 방에서 그 계정의 자리에 client 를 붙여 방 상태(방 토큰)를 보내고,
+    /// 이어서 지금 좌석 토큰으로 경기 배정을 보낸 뒤 로비 연결을 닫는다(자리는 남는다. Assign 과 같은 끝). 자리의 닉네임은 계정의 지금 닉네임으로 바꾼다.
+    /// 진행 중인 경기가 없거나 그 경기의 방에 그 계정의 자리가 없으면(찾은 뒤 경기가 끝남) RoomNotFound.
+    /// </summary>
+    private Refusal? Rejoin(IGameClient client, SeatTicket? ongoing, PlayerProfile player)
+    {
+        if (ongoing == null)
+            return new Refusal(ConnectionErrors.RoomNotFound, "no match in progress");
+
+        Room? room = _rooms.RoomOfSession(ongoing.SessionId);
+        RoomSeat? seat = room?.Seats.FirstOrDefault(candidate => candidate.Player.PlayerId == player.PlayerId);
+        if (room == null || seat == null)
+            return new Refusal(ConnectionErrors.RoomNotFound, $"no room seat for {ongoing}");
+
+        IGameClient? previous = _rooms.Attach(room, seat, client);
+        seat.Player = player;
+        previous?.Close("replaced by a new connection");
+        _logger.LogInformation("{Client} ({Player}) rejoined {Session} of room {Room}", client.Id, player, ongoing, room.Id);
+        SendState(room);
+        _rooms.Detach(seat);
+        client.Send(new GameAssignedMessage { SessionId = ongoing.SessionId, SessionToken = ongoing.Token });
+        client.Close("game assigned");
         return null;
     }
 

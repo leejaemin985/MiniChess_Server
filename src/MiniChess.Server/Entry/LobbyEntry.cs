@@ -9,7 +9,7 @@ using MiniChess.Server.Users;
 namespace MiniChess.Server.Entry;
 
 /// <summary>
-/// 로비 연결(/ws) 하나의 수명(첫 메시지 JoinMatch 검사를 마친 뒤): 접속 토큰으로 계정을 찾음 → 그 계정으로 대기방에 들어감(Matchmaker.Join, 방 복귀 포함)
+/// 로비 연결(/ws) 하나의 수명(첫 메시지 JoinMatch 검사를 마친 뒤): 접속 토큰으로 계정을 찾음 → 그 계정으로 대기방에 들어감(Matchmaker.Join, 방 복귀와 경기 다시 들어가기 포함)
 /// → 방에서 준비와 Ping 을 받음 → 두 사람이 모두 준비하면 Matchmaker 가 GameAssignedMessage 를 보내고 연결을 닫는다.
 /// 경기는 클라이언트가 인게임 연결(/game)로 따로 들어가서 하고, 끝나면 새 로비 연결로 방에 돌아온다.
 /// 계정은 대기방 잠금에 들어가기 전에 찾는다(DB 를 기다리는 동안 다른 참가를 막지 않게). 토큰이 없거나 맞지 않거나 만료됐으면 LoginRequired,

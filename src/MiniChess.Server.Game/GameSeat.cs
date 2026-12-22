@@ -73,3 +73,19 @@ public sealed class GameSessionTicket
 
     public override string ToString() => $"session {SessionId}";
 }
+
+/// <summary>진행 중인 경기의 좌석 하나에 들어갈 세션 Id 와 지금 좌석 토큰(경기 다시 들어가기, GameHost.SeatOf). 토큰 값은 로그에 남기지 않는다.</summary>
+public sealed class SeatTicket
+{
+    internal SeatTicket(string sessionId, string token)
+    {
+        SessionId = sessionId;
+        Token = token;
+    }
+
+    public string SessionId { get; }
+
+    public string Token { get; }
+
+    public override string ToString() => $"session {SessionId}";
+}

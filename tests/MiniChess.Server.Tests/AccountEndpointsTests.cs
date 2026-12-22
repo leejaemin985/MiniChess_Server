@@ -4,9 +4,11 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
+using MiniChess.Core.Common;
 using MiniChess.Protocol;
 using MiniChess.Protocol.Accounts;
 using MiniChess.Protocol.Connection;
+using MiniChess.Server.Game;
 using MiniChess.Server.Tests.Support;
 using static MiniChess.Server.Tests.Support.MatchSteps;
 
@@ -186,6 +188,39 @@ public class AccountEndpointsTests : IClassFixture<ServerFactory>
         await using TestClient again = await TestClient.ConnectAsync(_server);
         await again.SendAsync(Join(MatchMode.JoinRoom, roomId, accessToken: login.AccessToken));
         Assert.Equal(signUp.PlayerId, MyPlayerId(await again.NextAsync("RoomState")));
+        Assert.Null(login.RejoinSecondsLeft);
+    }
+
+    // 경기 중에 같은 계정으로 로그인하면 앞 기기의 경기 연결은 LoggedInElsewhere 로 닫히고, 상대에게는 끊김으로 보인다.
+    // 로그인의 답에는 다시 들어갈 수 있는 남은 시간이 실리고, 새 로그인은 경기 다시 들어가기로 같은 방(같은 방 토큰)과 그 좌석을 받아 지금 상태부터 이어서 한다.
+    [Fact]
+    public async Task LoggingInDuringAMatch_HandsTheMatchToTheNewLogin()
+    {
+        HttpClient http = _server.CreateClient();
+        GuestSignUpResponse signUp = await ReadAsync<GuestSignUpResponse>(await PostAsync(http, ProtocolInfo.GuestSignUpPath, new GuestSignUpRequest { Nickname = "경기중" }), HttpStatusCode.OK);
+        Assert.Null(signUp.RejoinSecondsLeft);
+        await using TestClient lobby = await TestClient.ConnectAsync(_server);
+        await using TestClient opponentLobby = await TestClient.ConnectAsync(_server);
+        (JsonElement room, _) = await EnterOneRoomAsync(lobby, opponentLobby, Join(accessToken: signUp.AccessToken));
+        await ReadyBothAsync(lobby, opponentLobby);
+        await using TestClient game = await EnterAssignedGameAsync(_server, lobby);
+        await using TestClient opponent = await EnterAssignedGameAsync(_server, opponentLobby);
+        await game.NextAsync("MatchStarted");
+        await opponent.NextAsync("MatchStarted");
+
+        LoginResponse login = await ReadAsync<LoginResponse>(await PostAsync(http, ProtocolInfo.GuestLoginPath, new GuestLoginRequest { GuestKey = signUp.GuestKey }), HttpStatusCode.OK);
+
+        Assert.Equal(ConnectionErrors.LoggedInElsewhere, await game.NextErrorAsync());
+        await game.WaitClosedAsync();
+        Assert.False((await opponent.NextAsync("OpponentConnection")).GetProperty("Connected").GetBoolean());
+        Assert.InRange(login.RejoinSecondsLeft ?? -1, 1, (int)new GameSessionOptions().ReconnectGrace.TotalSeconds);
+
+        await using TestClient newLobby = await TestClient.ConnectAsync(_server);
+        await newLobby.SendAsync(Join(MatchMode.Rejoin, accessToken: login.AccessToken));
+        Assert.Equal(room.GetProperty("RoomToken").GetString(), (await newLobby.NextAsync("RoomState")).GetProperty("RoomToken").GetString());
+        await using TestClient newGame = await EnterAssignedGameAsync(_server, newLobby);
+        Assert.Equal(nameof(Team.Player1), (await newGame.NextAsync("MatchStarted")).GetProperty("YourTeam").GetString());
+        Assert.True((await opponent.NextAsync("OpponentConnection")).GetProperty("Connected").GetBoolean());
     }
 
     // 계정 만들기는 아이디/비밀번호와 게스트를 합쳐 주소마다 한 시간에 정한 수까지 받고, 넘으면 TooManyRequests 와 기다릴 시간(Retry-After)을 준다.
