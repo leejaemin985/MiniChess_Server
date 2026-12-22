@@ -27,7 +27,7 @@ public class AccountServiceTests
 
         Assert.NotNull(grant);
         Assert.Equal("create01", grant.Account.Nickname);
-        Assert.Equal(grant.Account, await _accounts.FindByAccessTokenAsync(grant.AccessToken));
+        Assert.Equal(grant.Account, await AccountOfAsync(grant.AccessToken));
         Assert.DoesNotContain(grant.AccessToken, grant.ToString());
 
         await using UsersDbContext db = _database.Factory.CreateDbContext();
@@ -80,7 +80,7 @@ public class AccountServiceTests
         Assert.NotNull(grant);
         Assert.Equal(created.Account, grant.Account);
         Assert.NotEqual(created.AccessToken, grant.AccessToken);
-        Assert.Equal(created.Account, await _accounts.FindByAccessTokenAsync(grant.AccessToken));
+        Assert.Equal(created.Account, await AccountOfAsync(grant.AccessToken));
         Assert.Null(await _accounts.LogInWithPasswordAsync("login01", "wrong pass"));
         Assert.Null(await _accounts.LogInWithPasswordAsync("login01", "Right pass"));
         Assert.Null(await _accounts.LogInWithPasswordAsync("nobody02", "right pass"));
@@ -129,6 +129,9 @@ public class AccountServiceTests
         return (await db.PasswordCredentials.SingleAsync(p => p.Identity.AccountId == accountId)).Hash;
     }
 
+    /// <summary>접속 토큰이 쓸 수 있으면 그 계정, 아니면 null.</summary>
+    private async Task<AccountInfo?> AccountOfAsync(string? accessToken) => (await _accounts.CheckAccessTokenAsync(accessToken)).Account;
+
     // 계정을 만들면 로그인까지 된다: 받은 접속 토큰으로 바로 계정을 찾는다. 게스트 키와 토큰은 해시로만 저장한다.
     [Fact]
     public async Task CreateGuest_SavesTheAccount_AndLogsIn_KeepingSecretsOnlyAsHashes()
@@ -141,7 +144,7 @@ public class AccountServiceTests
         Assert.True(Secrets.IsWellFormed(signUp.GuestKey));
         Assert.True(Secrets.IsWellFormed(signUp.Login.AccessToken));
         Assert.Equal(_options.AccessTokenLifetime, signUp.Login.ExpiresIn);
-        Assert.Equal(signUp.Account, await _accounts.FindByAccessTokenAsync(signUp.Login.AccessToken));
+        Assert.Equal(signUp.Account, await AccountOfAsync(signUp.Login.AccessToken));
         Assert.DoesNotContain(signUp.GuestKey, signUp.ToString());
         Assert.DoesNotContain(signUp.Login.AccessToken, signUp.ToString());
 
@@ -192,7 +195,7 @@ public class AccountServiceTests
         Assert.Equal(signUp.Account, grant.Account);
         Assert.Equal(_options.AccessTokenLifetime, grant.ExpiresIn);
         Assert.NotEqual(signUp.Login.AccessToken, grant.AccessToken);
-        Assert.Equal(signUp.Account, await _accounts.FindByAccessTokenAsync(grant.AccessToken));
+        Assert.Equal(signUp.Account, await AccountOfAsync(grant.AccessToken));
 
         await using UsersDbContext db = _database.Factory.CreateDbContext();
         Account saved = await db.Accounts.SingleAsync(a => a.Id == signUp.Account.Id);
@@ -211,11 +214,53 @@ public class AccountServiceTests
     }
 
     [Fact]
-    public async Task FindByAccessToken_WithAnUnknownOrMalformedToken_ReturnsNull()
+    public async Task CheckAccessToken_WithAnUnknownOrMalformedToken_IsInvalid()
     {
-        Assert.Null(await _accounts.FindByAccessTokenAsync(Secrets.New()));
-        Assert.Null(await _accounts.FindByAccessTokenAsync("not a token"));
-        Assert.Null(await _accounts.FindByAccessTokenAsync(null));
+        Assert.Equal(AccessTokenCheck.Invalid, await _accounts.CheckAccessTokenAsync(Secrets.New()));
+        Assert.Equal(AccessTokenCheck.Invalid, await _accounts.CheckAccessTokenAsync("not a token"));
+        Assert.Equal(AccessTokenCheck.Invalid, await _accounts.CheckAccessTokenAsync(null));
+    }
+
+    // 한 계정은 한 곳에서만: 어느 수단으로든 로그인하면 그 계정의 앞 토큰은 LoggedInElsewhere 가 되고, 다른 계정의 토큰은 그대로다.
+    [Fact]
+    public async Task LogIn_MakesTheAccountsEarlierTokensLoggedInElsewhere_OnlyForThatAccount()
+    {
+        GuestSignUp guest = await _accounts.CreateGuestAsync("한곳");
+        GuestSignUp other = await _accounts.CreateGuestAsync("남의계정");
+        AccessGrant guestAgain = (await _accounts.LogInGuestAsync(guest.GuestKey))!;
+        AccessGrant created = (await _accounts.CreateWithPasswordAsync("oneplace", "secret pass"))!;
+        AccessGrant loggedIn = (await _accounts.LogInWithPasswordAsync("oneplace", "secret pass"))!;
+
+        Assert.Equal(AccessTokenCheck.LoggedInElsewhere, await _accounts.CheckAccessTokenAsync(guest.Login.AccessToken));
+        Assert.Equal(AccessTokenCheck.Valid(guest.Account), await _accounts.CheckAccessTokenAsync(guestAgain.AccessToken));
+        Assert.Equal(AccessTokenCheck.LoggedInElsewhere, await _accounts.CheckAccessTokenAsync(created.AccessToken));
+        Assert.Equal(AccessTokenCheck.Valid(created.Account), await _accounts.CheckAccessTokenAsync(loggedIn.AccessToken));
+        Assert.Equal(AccessTokenCheck.Valid(other.Account), await _accounts.CheckAccessTokenAsync(other.Login.AccessToken));
+    }
+
+    // 다른 곳의 로그인으로 무효가 된 토큰도 만료되면 그냥 만료(Invalid)다. 다음 로그인 때 지워진다.
+    [Fact]
+    public async Task LoggedInElsewhereToken_OnceExpired_IsInvalid()
+    {
+        GuestSignUp signUp = await _accounts.CreateGuestAsync("무효만료");
+        await _accounts.LogInGuestAsync(signUp.GuestKey);
+
+        _time.Advance(_options.AccessTokenLifetime);
+
+        Assert.Equal(AccessTokenCheck.Invalid, await _accounts.CheckAccessTokenAsync(signUp.Login.AccessToken));
+    }
+
+    // 같은 계정의 로그인이 동시에 여러 개 와도 쓸 수 있는 토큰은 하나만 남고, 나머지는 LoggedInElsewhere 다.
+    [Fact]
+    public async Task ConcurrentLogIns_OfOneAccount_LeaveExactlyOneUsableToken()
+    {
+        GuestSignUp signUp = await _accounts.CreateGuestAsync("동시");
+
+        AccessGrant?[] grants = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => _accounts.LogInGuestAsync(signUp.GuestKey))));
+        AccessTokenCheck[] checks = await Task.WhenAll(grants.Select(grant => _accounts.CheckAccessTokenAsync(grant!.AccessToken)));
+
+        Assert.Single(checks, check => check.Status == AccessTokenStatus.Valid);
+        Assert.Equal(grants.Length - 1, checks.Count(check => check.Status == AccessTokenStatus.LoggedInElsewhere));
     }
 
     [Fact]
@@ -225,10 +270,10 @@ public class AccountServiceTests
         AccessGrant grant = (await _accounts.LogInGuestAsync(signUp.GuestKey))!;
 
         _time.Advance(_options.AccessTokenLifetime - TimeSpan.FromSeconds(1));
-        Assert.Equal(signUp.Account, await _accounts.FindByAccessTokenAsync(grant.AccessToken));
+        Assert.Equal(signUp.Account, await AccountOfAsync(grant.AccessToken));
 
         _time.Advance(TimeSpan.FromSeconds(1));
-        Assert.Null(await _accounts.FindByAccessTokenAsync(grant.AccessToken));
+        Assert.Null(await AccountOfAsync(grant.AccessToken));
     }
 
     [Fact]
@@ -256,7 +301,7 @@ public class AccountServiceTests
         AccountInfo? changed = await _accounts.ChangeNicknameAsync(signUp.Account.Id, "새이름");
 
         Assert.Equal(signUp.Account with { Nickname = "새이름" }, changed);
-        Assert.Equal(changed, await _accounts.FindByAccessTokenAsync(grant.AccessToken));
+        Assert.Equal(changed, await AccountOfAsync(grant.AccessToken));
     }
 
     [Fact]

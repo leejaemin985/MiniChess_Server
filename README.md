@@ -29,7 +29,7 @@
 | `src/MiniChess.Server/Lobby/` | 대기방 규칙, 방 목록과 서버 자리 대기열 | `Matchmaker`, `RoomRegistry`, `Room`(`RoomSeat`), `LobbyOptions` |
 | `src/MiniChess.Server/Accounts/` | 계정 HTTP API(아이디/비밀번호와 게스트의 계정 만들기와 로그인, 내 계정, 닉네임 바꾸기): 본문 읽기, 실패 코드, CORS, 계정 만들기와 비밀번호 로그인의 주소별 속도 제한 | `AccountEndpoints` |
 | `src/MiniChess.Server.Game/` | 세션 목록과 세션 하나(입장, 명령, 시간 초과, 끊김과 재접속, 무효 처리), 재현 기록, 좌석 토큰 | `GameHost`, `GameSession`, `GameSeat`(`EnterResult`, `GameSessionTicket`), `MatchRecord`, `SessionToken`, `IGameClient`, `GameSessionOptions` |
-| `src/MiniChess.Server.Users/` | 계정 만들기(로그인까지), 아이디/비밀번호와 게스트 로그인, 비밀번호 해시, 접속 토큰으로 계정 찾기, 닉네임 바꾸기. DB 표(`UsersDbContext`)와 마이그레이션(`Migrations/`, 도구가 만든 파일) | `IAccounts`, `AccountService`, `PasswordHasher`, `UsersDbContext`, `UsersDatabase`, `AccountInfo`(`AccessGrant`, `GuestSignUp`), `Secrets`, `UsersOptions` |
+| `src/MiniChess.Server.Users/` | 계정 만들기(로그인까지), 아이디/비밀번호와 게스트 로그인, 비밀번호 해시, 접속 토큰으로 계정 찾기, 닉네임 바꾸기. DB 표(`UsersDbContext`)와 마이그레이션(`Migrations/`, 도구가 만든 파일) | `IAccounts`, `AccountService`, `PasswordHasher`, `UsersDbContext`, `UsersDatabase`, `AccountInfo`(`AccessGrant`, `GuestSignUp`, `AccessTokenCheck`), `Secrets`, `UsersOptions` |
 | `tests/` | 세 테스트 프로젝트. 아래 6장 "테스트 지도" | |
 | `.config/dotnet-tools.json` | 마이그레이션 도구(`dotnet ef`). `dotnet tool restore` 로 받는다 | |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 | |
@@ -68,7 +68,8 @@
 6. **각 연결에는 자기 팀 시점만 보낸다.** 스냅샷은 `GetSnapshot(team)`, 이벤트는 `GetVisibleEvents(team, events)` 로 만든다. 무엇을 숨기는지는 Core(`GameVisibility`, `GameProjection`)가 정한다. 상태 갱신의 차이도 그 팀 시점의 스냅샷끼리 잰다(좌석마다 `SnapshotSender`).
 7. **경기 시드는 클라이언트에 보내지 않는다.** 무작위 배치 난수도 경기 시드와 따로 만든다(배치 결과로 시드를 좁히지 못하게).
 8. **참가와 입장은 버전과 설정이 같을 때만 받는다.** `JoinMatchMessage` 와 `EnterGameMessage` 의 `ProtocolVersion` 과 `ConfigHash` 가 서버와 다르면(`EntryCheck`), 또는 없거나 들어갈 수 없는 방, 없는 세션, 맞지 않는 토큰이면 연결 오류 코드를 보내고 닫는다. 자세한 이유는 서버 로그에만 남긴다.
-   로비 참가는 로그인한 계정으로만 한다. `LobbyEntry` 가 대기방 잠금 밖에서 접속 토큰의 계정을 찾아 `Matchmaker.Join` 에 넘기고(`PlayerProfile`), 없으면 `LoginRequired` 로 닫는다. 대기방과 세션은 계정을 닉네임과 PlayerId 로만 안다.
+   로비 참가는 로그인한 계정으로만 한다. `LobbyEntry` 가 대기방 잠금 밖에서 접속 토큰의 계정을 찾아 `Matchmaker.Join` 에 넘기고(`PlayerProfile`), 없으면 `LoginRequired`, 다른 곳의 로그인으로 무효가 된 토큰이면 `LoggedInElsewhere` 로 닫는다. 대기방과 세션은 계정을 닉네임과 PlayerId 로만 안다.
+   한 계정은 한 곳에서만 로그인한다. 로그인하면 `IAccounts` 가 그 계정의 앞 토큰을 무효로 하고, 로그인 API 가 그 계정이 대기방에 붙어 있던 연결을 닫는다(`Matchmaker.SignOut`). 경기 중인 연결은 그대로 두고, 경기 뒤 돌아올 때 토큰으로 거절한다.
 9. **대기방은 `Matchmaker` 잠금 안에서만 바꾼다.** 자리, 자리의 연결, 배정한 세션은 `RoomRegistry` 를 거쳐 바꾼다(찾기 목록을 같이 고친다). 방이 바뀌면 방에 있는 사람에게 방 상태를 보낸다.
 10. **사용자 계층(`MiniChess.Server.Users`)은 로비, 인게임, ASP.NET 을 모른다.** 이 라이브러리는 Protocol 만 참조한다. DB 는 이 라이브러리만 다루고, 밖에는 `IAccounts` 와 `AccountInfo` 같은 결과만 내보낸다(EF 의 표 타입은 `internal`). 서버는 `IAccounts` 로만 부른다(서버 테스트가 메모리 가짜로 바꾼다).
 
@@ -86,7 +87,7 @@
 - **순서**: 세션 → `Matchmaker` → `GameHost`. 경기 종료 알림(`GameHost.SessionEnded`)이 끝나는 세션의 잠금 안에서 오고, `Matchmaker` 는 잠금 안에서 `GameHost.TryCreate` 를 부르기 때문이다. 그래서 `Matchmaker` 잠금 안에서는 세션을 부르지 않는다. `ConnectionRegistry` 는 잠금 안에서 다른 잠금을 잡지 않는다.
 - **들어오는 곳**: 연결마다 메시지 루프 하나(`LobbyEntry`, `GameEntry`. 한 연결의 메시지는 차례로 처리된다), 타이머(세션의 입장, 턴, 재접속 시간과 대기방의 복귀 시간), 연결마다 보내기 루프(`PlayerConnection`, 잠그는 것 없음), HTTP 요청(`/rooms`, `/status`, 계정 API), 서버 종료(`ApplicationStopping`).
 - **잠금 안에서 하지 않는 것**: 네트워크 기다리기(보내기는 큐에 넣기만 한다), DB 부르기(`IAccounts`), 다른 세션 부르기. DB 가 필요한 일은 잠금에 들어가기 전에 끝내 두거나(로비 참가의 계정 찾기는 `LobbyEntry` 가 `Matchmaker.Join` 전에 한다), 잠금 밖에서 처리한다.
-- **사용자 DB**: `AccountService` 는 호출마다 DB 컨텍스트를 새로 만들어 잠금 없이 여러 스레드에서 부른다. 같은 계정을 동시에 바꾸는 일의 순서는 DB 가 정한다. 계정 API(`AccountEndpoints`)는 서버의 잠금을 잡지 않는다.
+- **사용자 DB**: `AccountService` 는 호출마다 DB 컨텍스트를 새로 만들어 잠금 없이 여러 스레드에서 부른다. 같은 계정을 동시에 바꾸는 일의 순서는 DB 가 정한다(같은 계정의 로그인은 계정 줄을 잠가 차례로 한다). 계정 API(`AccountEndpoints`)는 DB 를 기다리는 동안 서버의 잠금을 잡지 않고, 로그인을 마친 뒤 그 계정의 대기방 연결을 닫을 때(`Matchmaker.SignOut`)만 `Matchmaker` 잠금을 잡는다.
 - **늦게 온 타이머**: 타이머가 잠금을 기다리는 사이에 상황이 바뀌었을 수 있다. 처리 전에 그 일이 아직 유효한지 본다(턴 번호, 재접속 차례, 방이 아직 목록에 있는지).
 - **시간**: 모든 시간은 `TimeProvider` 로 잰다. 단위 테스트는 `FakeTimeProvider.Advance` 로 시간을 넘긴다.
 
@@ -121,7 +122,8 @@ WebSocket 접속 → `PlayerConnection` 으로 감쌈 → 연결 목록에 넣�
 - **아이디/비밀번호로 로그인**(POST): 새 접속 토큰을 준다. 없는 아이디와 틀린 비밀번호는 같은 `WrongCredentials` 다. 주소별 속도 제한(`Server:PasswordLoginsPerAddressPerMinute`)이 붙는다.
 - **게스트 계정 만들기**(POST): 닉네임을 검사하고(`Nicknames`) 계정을 만들어 로그인까지 한다. 답에 게스트 키와 접속 토큰이 함께 온다. 아이디/비밀번호 계정 만들기와 같은 속도 제한이 붙는다.
 - **게스트 키로 로그인**(POST): 새 접속 토큰을 준다. 키에 맞는 계정이 없으면 `UnknownGuestKey`.
-- **내 계정**(GET), **닉네임 바꾸기**(PUT): `Authorization: Bearer 접속 토큰` 으로 계정을 찾는다.
+- **한 계정 한 곳**: 두 로그인은 그 계정의 앞 접속 토큰을 무효로 하고(DB 의 `revoked_at`. 만료될 때까지 남겨 "다른 곳에서 로그인"을 알아본다), 그 계정이 대기방에 붙어 있던 연결을 `LoggedInElsewhere` 로 닫는다(`Matchmaker.SignOut`). 같은 계정의 로그인이 동시에 오면 `AccountService` 가 계정 줄을 잠가 차례로 처리한다.
+- **내 계정**(GET), **닉네임 바꾸기**(PUT): `Authorization: Bearer 접속 토큰` 으로 계정을 찾는다. 쓸 수 없는 토큰은 `LoginRequired`, 다른 곳의 로그인으로 무효가 된 토큰은 `LoggedInElsewhere` 다.
 - 실패는 HTTP 상태와 본문 `{ "Code": ... }`(Protocol 의 `AccountErrors`, 상태는 `AccountErrors.StatusOf`)다. 처리 중 예외는 본문 없는 500 이다.
 - 모든 답은 캐시하지 않게 하고(no-store), 이 경로들에만 CORS 를 연다(웹 빌드).
 
@@ -153,6 +155,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `TooManyConnections` | `ConnectionRegistry`(`MaxConnectionsPerAddress`) | 닫음 |
 | `Maintenance` | 서버 종료 세 단계 모두, 종료 중에 온 접속과 참가 | 닫음 |
 | `LoginRequired` | `LobbyEntry`(참가 메시지의 접속 토큰이 없거나 맞지 않거나 만료됨) | 닫음 |
+| `LoggedInElsewhere` | `LobbyEntry`(다른 곳의 로그인으로 무효가 된 접속 토큰으로 참가. 방에 들어간 뒤 다시 확인할 때 포함), `Matchmaker.SignOut`(대기방에 있는 동안 같은 계정이 로그인) | 닫음 |
 | `RoomNotFound` | `Matchmaker`(방 입장: 없는 Id. 방 복귀: 없는 방, 맞지 않는 토큰, 비워진 자리) | 닫음 |
 | `RoomFull` | `Matchmaker`(방 입장: 자리가 찼거나 경기 중) | 닫음 |
 | `EntryDenied` | `GameHost.Enter`, `GameSession.Enter`(없는 세션, 끝난 경기, 맞지 않는 토큰) | 닫음 |
@@ -242,7 +245,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | 파일 | 보는 것 |
 |---|---|
 | `PasswordHasherTests` | 비밀번호 해시(DB 없음): 해시마다 새 솔트, 페퍼가 다르면 맞지 않음, 저장한 페퍼 번호와 반복 횟수로 확인, 다시 해시할 조건, 페퍼 검사 |
-| `AccountServiceTests` | 아이디/비밀번호 계정 만들기(해시만 저장, 쓰는 아이디, 동시에 같은 아이디), 비밀번호 로그인(틀린 비밀번호, 페퍼, 페퍼를 바꾼 뒤 다시 해시), 게스트 계정 만들기, 게스트 키로 로그인, 접속 토큰으로 찾기와 만료, 만료된 토큰 지우기, 닉네임 규칙과 바꾸기, 비밀 값은 해시로만 저장 |
+| `AccountServiceTests` | 아이디/비밀번호 계정 만들기(해시만 저장, 쓰는 아이디, 동시에 같은 아이디), 비밀번호 로그인(틀린 비밀번호, 페퍼, 페퍼를 바꾼 뒤 다시 해시), 게스트 계정 만들기, 게스트 키로 로그인, 접속 토큰으로 찾기와 만료, 로그인하면 앞 토큰이 무효(다른 곳에서 로그인, 동시 로그인), 만료된 토큰 지우기, 닉네임 규칙과 바꾸기, 비밀 값은 해시로만 저장 |
 | `MigrationTests` | 모델을 바꾸고 마이그레이션을 만들지 않았는지(DB 없이 돈다) |
 | `UsersDatabaseTests` | DB 접속 설정(`UsersDb` 절)으로 연결 문자열 만들기: 항목과 그 밖의 연결 옵션, 빠진 항목, 틀린 이름의 값을 드러내지 않음(DB 없이 돈다) |
 
@@ -250,14 +253,14 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 | 파일 | 방식 | 보는 것 |
 |---|---|---|
-| `MatchmakerTests` | 가짜 연결, 가짜 시계 | 대기방 규칙 전부: 입장, 준비와 배정, 준비 풀림, 복귀(그 자리의 계정만, 지금 닉네임으로)와 복귀 시간, 서버 자리 대기열, 퇴장, 방 목록, 서버 종료 |
+| `MatchmakerTests` | 가짜 연결, 가짜 시계 | 대기방 규칙 전부: 입장, 준비와 배정, 준비 풀림, 복귀(그 자리의 계정만, 지금 닉네임으로)와 복귀 시간, 서버 자리 대기열, 퇴장, 다른 곳에서 로그인한 계정 내보내기, 방 목록, 서버 종료 |
 | `ConnectionRegistryTests` | 가짜 연결 | 연결 수 제한(전체, 주소별), 서버 종료 때 남은 연결 정리 |
 | `PlayerConnectionTests` | 가짜 소켓 | 보내기 큐, 거절에 쓰는 코드, Debug 로그의 비밀 값 가림 |
 | `EnvFileTests` | 임시 파일 | 비밀 설정 파일(`.env`) 읽기: 줄 형식, 따옴표와 특수 문자, 이미 있는 환경 변수, 형식 오류에 줄 내용을 드러내지 않음 |
 | `CommentRuleTests` | 소스 파일 읽기 | 주석 규칙(9장) 중 기계적으로 찾을 수 있는 것 |
 | `ClientEntryTests` | WebSocket | 연결 수 제한, 첫 메시지 제한 시간, 프록시가 보낸 클라이언트 주소, `/status`, `/rooms` 와 CORS |
-| `LobbyTests` | WebSocket | 참가 검사(로그인 포함), 접속 토큰의 계정으로 입장, 대기방 입장과 준비, 경기 배정, 가득 찬 서버 |
-| `AccountEndpointsTests` | HTTP, 가짜 계정 | 계정 API: 아이디/비밀번호와 게스트의 계정 만들기와 로그인, 내 계정, 닉네임 바꾸기, 실패 코드와 HTTP 상태, 주소별 속도 제한(계정 만들기, 비밀번호 로그인), 페퍼가 없으면 시작하지 않음, CORS, 캐시 금지 |
+| `LobbyTests` | WebSocket | 참가 검사(로그인, 다른 곳의 로그인으로 무효가 된 토큰 포함), 접속 토큰의 계정으로 입장, 대기방 입장과 준비, 경기 배정, 가득 찬 서버 |
+| `AccountEndpointsTests` | HTTP, 가짜 계정 | 계정 API: 아이디/비밀번호와 게스트의 계정 만들기와 로그인, 내 계정, 닉네임 바꾸기, 다시 로그인하면 앞 로그인이 대기방에서 나가고 그 토큰이 거절됨, 실패 코드와 HTTP 상태, 주소별 속도 제한(계정 만들기, 비밀번호 로그인), 페퍼가 없으면 시작하지 않음, CORS, 캐시 금지 |
 | `GameEntryTests` | WebSocket | 토큰으로 인게임 입장 |
 | `MatchFlowTests` | WebSocket | 대기방 → 인게임 → 복귀와 다음 경기, 요청 번호, 숨김 규칙, 잘못된 입력, 무응답, 끊김과 재접속, 서버 종료 |
 

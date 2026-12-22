@@ -226,6 +226,35 @@ public class MatchmakerTests
         Assert.Equal(ConnectionErrors.RoomNotFound, Join(new FakeClient("guest"), MatchMode.JoinRoom, left.RoomId)?.Code);
     }
 
+    // 다른 곳에서 로그인한 계정은 방에 붙어 있던 연결이 LoggedInElsewhere 를 받고 닫히며 자리가 빈다. 같은 방의 상대는 남아 바뀐 방 상태를 받는다.
+    [Fact]
+    public void SignOut_ClosesThatAccountsLobbyConnection_AndFreesItsSeat()
+    {
+        var (first, second) = FillARoom();
+
+        _matchmaker.SignOut(first.Id);
+
+        Assert.Equal(ConnectionErrors.LoggedInElsewhere, first.Last<ErrorMessage>().Code);
+        Assert.Equal("logged in elsewhere", first.ClosedWith);
+        Assert.Null(second.ClosedWith);
+        Assert.Equal(new[] { second.Id }, StateOf(second).Members.Select(member => member.PlayerId));
+        Assert.Equal(1, _matchmaker.RoomCount);
+    }
+
+    // 경기 중이라 로비 연결이 없는 자리는 그대로 둔다(무효가 된 토큰으로 돌아오는 것은 LobbyEntry 가 거절한다).
+    [Fact]
+    public void SignOut_LeavesASeatWithoutALobbyConnection()
+    {
+        var (first, second) = StartAndEndAGame();
+        int received = first.Received.Count();
+
+        _matchmaker.SignOut(first.Id);
+
+        Assert.Equal(received, first.Received.Count());
+        Assert.Equal(new[] { first.Id, second.Id }, StateOf(second).Members.Select(member => member.PlayerId));
+        Assert.Null(Back(new FakeClient("first-back"), StateOf(first)));
+    }
+
     // 방 목록은 들어갈 수 있는 방이 먼저, 그 안에서는 오래된 방이 먼저이고 방마다 Id, 인원, 상태만 싣는다. 상한을 넘는 방은 싣지 않는다.
     [Fact]
     public void RoomList_PutsEnterableRoomsFirst_OldestFirst_UpToTheLimit()

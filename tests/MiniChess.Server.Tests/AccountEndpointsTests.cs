@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using MiniChess.Protocol;
 using MiniChess.Protocol.Accounts;
+using MiniChess.Protocol.Connection;
 using MiniChess.Server.Tests.Support;
 using static MiniChess.Server.Tests.Support.MatchSteps;
 
@@ -155,6 +156,36 @@ public class AccountEndpointsTests : IClassFixture<ServerFactory>
         await AssertFailureAsync(await http.SendAsync(basic), AccountErrors.LoginRequired);
         await AssertFailureAsync(await SendAsync(http, HttpMethod.Put, ProtocolInfo.NicknamePath, null, new NicknameChangeRequest { Nickname = "새이름" }),
             AccountErrors.LoginRequired);
+    }
+
+    // 한 계정은 한 곳에서만: 같은 계정으로 다시 로그인하면 대기방에 있던 앞 로그인의 연결은 LoggedInElsewhere 를 받고 닫히며 자리가 빈다(같은 방의 상대는 그대로).
+    // 앞 토큰으로는 내 계정도 대기방 참가도 LoggedInElsewhere 이고, 새 토큰으로는 그 방에 다시 들어간다.
+    [Fact]
+    public async Task LoggingInAgain_SignsTheEarlierLoginOutOfItsRoom_AndRefusesItsToken()
+    {
+        HttpClient http = _server.CreateClient();
+        GuestSignUpResponse signUp = await ReadAsync<GuestSignUpResponse>(await PostAsync(http, ProtocolInfo.GuestSignUpPath, new GuestSignUpRequest { Nickname = "앞기기" }), HttpStatusCode.OK);
+        await using TestClient first = await TestClient.ConnectAsync(_server);
+        await using TestClient opponent = await TestClient.ConnectAsync(_server);
+        (JsonElement room, _) = await EnterOneRoomAsync(first, opponent, Join(accessToken: signUp.AccessToken));
+        string roomId = room.GetProperty("RoomId").GetString()!;
+
+        LoginResponse login = await ReadAsync<LoginResponse>(await PostAsync(http, ProtocolInfo.GuestLoginPath, new GuestLoginRequest { GuestKey = signUp.GuestKey }), HttpStatusCode.OK);
+
+        Assert.Equal(ConnectionErrors.LoggedInElsewhere, await first.NextErrorAsync());
+        await first.WaitClosedAsync();
+        Assert.Single((await opponent.NextAsync("RoomState")).GetProperty("Members").EnumerateArray());
+
+        await AssertFailureAsync(await SendAsync(http, HttpMethod.Get, ProtocolInfo.ProfilePath, signUp.AccessToken), AccountErrors.LoggedInElsewhere);
+        await using (TestClient stale = await TestClient.ConnectAsync(_server))
+        {
+            await stale.SendAsync(Join(MatchMode.JoinRoom, roomId, accessToken: signUp.AccessToken));
+            Assert.Equal(ConnectionErrors.LoggedInElsewhere, await stale.NextErrorAsync());
+        }
+
+        await using TestClient again = await TestClient.ConnectAsync(_server);
+        await again.SendAsync(Join(MatchMode.JoinRoom, roomId, accessToken: login.AccessToken));
+        Assert.Equal(signUp.PlayerId, MyPlayerId(await again.NextAsync("RoomState")));
     }
 
     // 계정 만들기는 아이디/비밀번호와 게스트를 합쳐 주소마다 한 시간에 정한 수까지 받고, 넘으면 TooManyRequests 와 기다릴 시간(Retry-After)을 준다.

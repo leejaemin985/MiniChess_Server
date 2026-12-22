@@ -7,7 +7,8 @@ namespace MiniChess.Server.Tests.Support;
 
 /// <summary>
 /// 메모리 계정 목록(IAccounts). 서버 테스트가 MySQL 없이 돈다. 테스트 서버(ServerFactory)는 모두 Shared 하나를 쓴다(테스트끼리는 각자 만든 계정만 본다).
-/// 실제 규칙(해시 저장, 만료, DB)은 MiniChess.Server.Users.Tests 가 본다. 여기서는 토큰이 맞는지, 아이디와 비밀번호가 맞는지, 계정의 닉네임과 PlayerId 만 흉내 낸다.
+/// 실제 규칙(해시 저장, 만료, DB)은 MiniChess.Server.Users.Tests 가 본다. 여기서는 토큰이 맞는지, 아이디와 비밀번호가 맞는지, 계정의 닉네임과 PlayerId,
+/// 한 계정 한 곳(새 토큰을 주면 그 계정의 앞 토큰이 LoggedInElsewhere)만 흉내 낸다.
 /// </summary>
 internal sealed class FakeAccounts : IAccounts
 {
@@ -16,7 +17,7 @@ internal sealed class FakeAccounts : IAccounts
     public static readonly TimeSpan Lifetime = TimeSpan.FromDays(1);
 
     private readonly ConcurrentDictionary<long, AccountInfo> _accounts = new();
-    private readonly ConcurrentDictionary<string, long> _tokens = new();
+    private readonly ConcurrentDictionary<string, (long Id, bool Revoked)> _tokens = new();
     private readonly ConcurrentDictionary<string, long> _guestKeys = new();
     private readonly ConcurrentDictionary<string, (string Password, long Id)> _logins = new();
     private long _lastId;
@@ -24,10 +25,10 @@ internal sealed class FakeAccounts : IAccounts
     /// <summary>새 계정을 만들고 그 계정의 새 접속 토큰을 준다(로비 참가에 쓴다).</summary>
     public string NewToken(string nickname = "홍길동") => Issue(Create(nickname));
 
-    /// <summary>PlayerId 의 계정으로 다시 로그인한 새 접속 토큰(방 복귀처럼 같은 계정으로 다시 참가할 때).</summary>
+    /// <summary>PlayerId 의 계정으로 다시 로그인한 새 접속 토큰(방 복귀처럼 같은 계정으로 다시 참가할 때). 그 계정의 앞 토큰은 무효가 된다.</summary>
     public string TokenOf(string playerId) => Issue(_accounts.Values.Single(account => account.PlayerId == playerId));
 
-    /// <summary>토큰을 만료시킨다(다음 조회부터 null).</summary>
+    /// <summary>토큰을 만료시킨다(다음 확인부터 Invalid).</summary>
     public void Expire(string accessToken) => _tokens.TryRemove(accessToken, out _);
 
     public Task<AccessGrant?> CreateWithPasswordAsync(string loginId, string password, CancellationToken cancellation = default)
@@ -73,10 +74,12 @@ internal sealed class FakeAccounts : IAccounts
         return Task.FromResult(grant);
     }
 
-    public Task<AccountInfo?> FindByAccessTokenAsync(string? accessToken, CancellationToken cancellation = default)
+    public Task<AccessTokenCheck> CheckAccessTokenAsync(string? accessToken, CancellationToken cancellation = default)
     {
-        AccountInfo? account = accessToken != null && _tokens.TryGetValue(accessToken, out long id) ? _accounts[id] : null;
-        return Task.FromResult(account);
+        AccessTokenCheck check = accessToken == null || !_tokens.TryGetValue(accessToken, out (long Id, bool Revoked) token) ? AccessTokenCheck.Invalid
+            : token.Revoked ? AccessTokenCheck.LoggedInElsewhere
+            : AccessTokenCheck.Valid(_accounts[token.Id]);
+        return Task.FromResult(check);
     }
 
     public Task<AccountInfo?> ChangeNicknameAsync(long accountId, string nickname, CancellationToken cancellation = default)
@@ -101,10 +104,17 @@ internal sealed class FakeAccounts : IAccounts
         return account;
     }
 
+    /// <summary>account 의 새 접속 토큰. 그 계정의 앞 토큰은 무효가 된다(한 계정 한 곳).</summary>
     private string Issue(AccountInfo account)
     {
         string token = "access-" + Guid.NewGuid().ToString("N");
-        _tokens[token] = account.Id;
+        lock (_tokens)
+        {
+            foreach (KeyValuePair<string, (long Id, bool Revoked)> other in _tokens.Where(pair => pair.Value.Id == account.Id && !pair.Value.Revoked).ToList())
+                _tokens[other.Key] = (account.Id, true);
+            _tokens[token] = (account.Id, false);
+        }
+
         return token;
     }
 }

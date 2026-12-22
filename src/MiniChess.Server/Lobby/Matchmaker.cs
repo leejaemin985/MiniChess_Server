@@ -16,6 +16,7 @@ namespace MiniChess.Server.Lobby;
 ///     기다리는 시간에 제한은 없고 아무도 거절하지 않는다.
 ///   - 경기가 끝나면(GameHost.SessionEnded, 취소 포함) 자리 주인이 방 토큰으로 돌아온다(ReturnToRoom). LobbyOptions.ReturnTimeout 안에 돌아오지 않은 자리는 비운다.
 ///   - 방에 있는 연결이 끊기면 그 자리를 비운다(대기방에는 재접속 유예가 없다). 자리가 모두 빠진 방은 사라진다.
+///   - 한 계정은 한 곳에서만 로그인한다. 같은 계정이 다른 곳에서 로그인하면 방에 붙어 있던 그 계정의 연결을 LoggedInElsewhere 로 닫고 자리를 비운다(SignOut).
 ///   - 방 목록(ListRooms)은 방마다 Id, 인원, 상태만 내준다. 고른 방에는 방 입장으로 들어온다.
 /// 모든 처리를 잠금 하나로 차례로 한다. 잠금 안에서는 세션 생성과 보내기 큐에 넣기만 하고 네트워크를 기다리지 않는다.
 /// 경기 종료 알림은 끝나는 세션의 잠금 안에서 오므로, 잠금 순서는 세션 → 이 잠금 → GameHost 다(이 잠금 안에서 세션을 부르지 않는다).
@@ -158,6 +159,35 @@ public sealed class Matchmaker
             _logger.LogInformation("{Client} ({Player}) left room {Room}; {Count} rooms", client.Id, seat.Player, room.Id, _rooms.Count);
             if (!gone)
                 SendState(room);
+            if (leftQueue)
+                SendQueueStates();
+        }
+    }
+
+    /// <summary>
+    /// 그 계정(PlayerId)이 다른 곳에서 로그인했다(한 계정은 한 곳에서만). 방에 붙어 있는 그 계정의 로비 연결에 LoggedInElsewhere 를 알리고 닫으며 자리를 비운다.
+    /// 경기 중이라 로비 연결이 없는 자리는 그대로 둔다(경기 뒤 돌아올 때 무효가 된 접속 토큰으로 거절되고, 복귀 시간이 지나면 비워진다).
+    /// </summary>
+    public void SignOut(string playerId)
+    {
+        lock (_gate)
+        {
+            var signedIn = _rooms.List()
+                .SelectMany(room => room.Seats.Where(seat => seat.Player.PlayerId == playerId && seat.InRoom).Select(seat => (Room: room, Seat: seat)))
+                .ToList();
+            bool leftQueue = false;
+            foreach ((Room room, RoomSeat seat) in signedIn)
+            {
+                IGameClient client = seat.Client!;
+                client.Send(new ErrorMessage { Code = ConnectionErrors.LoggedInElsewhere });
+                client.Close("logged in elsewhere");
+                leftQueue |= _rooms.Unqueue(room);
+                bool gone = _rooms.Vacate(room, seat);
+                _logger.LogInformation("{Client} ({Player}) signed out of room {Room}: logged in elsewhere; {Count} rooms", client.Id, seat.Player, room.Id, _rooms.Count);
+                if (!gone)
+                    SendState(room);
+            }
+
             if (leftQueue)
                 SendQueueStates();
         }

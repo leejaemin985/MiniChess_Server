@@ -147,12 +147,26 @@ public class LobbyTests : IClassFixture<ServerFactory>
         }
     }
 
+    // 같은 계정이 다른 곳에서 로그인해 무효가 된 토큰이면 LoggedInElsewhere 를 보내고 닫는다(방에 넣지 않는다).
+    [Fact]
+    public async Task Join_WithATokenReplacedByALoginElsewhere_IsRejectedWithLoggedInElsewhere()
+    {
+        string replaced = FakeAccounts.Shared.NewToken();
+        FakeAccounts.Shared.TokenOf((await FakeAccounts.Shared.CheckAccessTokenAsync(replaced)).Account!.PlayerId);
+        await using TestClient client = await TestClient.ConnectAsync(_server);
+
+        await client.SendAsync(Join(MatchMode.CreateRoom, accessToken: replaced));
+
+        Assert.Equal(ConnectionErrors.LoggedInElsewhere, await client.NextErrorAsync());
+        await client.WaitClosedAsync();
+    }
+
     // 방에는 접속 토큰의 계정(닉네임, PlayerId)으로 들어간다.
     [Fact]
     public async Task Join_EntersTheRoomAsTheTokensAccount()
     {
         string token = FakeAccounts.Shared.NewToken("임꺽정");
-        AccountInfo account = (await FakeAccounts.Shared.FindByAccessTokenAsync(token))!;
+        AccountInfo account = (await FakeAccounts.Shared.CheckAccessTokenAsync(token)).Account!;
         await using TestClient client = await TestClient.ConnectAsync(_server);
 
         await client.SendAsync(Join(MatchMode.CreateRoom, accessToken: token));

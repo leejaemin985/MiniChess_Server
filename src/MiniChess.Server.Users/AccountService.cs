@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using MiniChess.Protocol;
 using MiniChess.Protocol.Accounts;
 using MySqlConnector;
@@ -8,7 +9,9 @@ namespace MiniChess.Server.Users;
 
 /// <summary>
 /// 계정과 로그인(IAccounts 의 DB 구현). 로그인 수단(AuthIdentity)마다 계정을 만들고 로그인하는 메서드가 있고, 로그인하면 접속 토큰을 준다
-/// (UsersOptions.AccessTokenLifetime 동안 쓴다). 그 뒤 서버는 접속 토큰으로 계정을 찾는다(FindByAccessTokenAsync).
+/// (UsersOptions.AccessTokenLifetime 동안 쓴다). 그 뒤 서버는 접속 토큰으로 계정을 찾는다(CheckAccessTokenAsync).
+///   - 한 계정은 한 곳에서만 로그인한다: 로그인하면 그 계정의 앞 토큰에 무효 표시(RevokedAt)를 한다(IssueTokenAsync).
+///     같은 계정의 로그인이 동시에 와도 계정 줄을 잠가 차례로 처리하므로 쓸 수 있는 토큰은 언제나 마지막 하나다.
 ///   - 아이디/비밀번호: CreateWithPasswordAsync 로 계정을 만들면 바로 로그인된다(첫 닉네임은 아이디). 그 뒤에는 LogInWithPasswordAsync.
 ///     비밀번호는 PasswordHasher 의 해시로만 저장한다(PasswordCredential). 방식이 바뀌었으면 로그인에 성공할 때 다시 해시한다.
 ///   - 게스트: CreateGuestAsync 로 계정을 만들면 게스트 키와 접속 토큰을 받는다. 클라이언트가 키를 간직한다(잃으면 계정에 다시 들어갈 수 없다).
@@ -88,7 +91,7 @@ public sealed class AccountService : IAccounts
 
     /// <summary>
     /// 아이디/비밀번호로 로그인해 새 접속 토큰을 준다. 없는 아이디거나 비밀번호가 틀리면 null이고, 둘의 걸리는 시간이 같다(PasswordHasher.VerifyNothing).
-    /// 저장한 해시의 방식이 지금과 다르면 이때 지금 방식으로 다시 저장한다. 이 계정의 만료된 토큰은 이때 지운다.
+    /// 저장한 해시의 방식이 지금과 다르면 이때 지금 방식으로 다시 저장한다. 이 계정의 앞 토큰은 무효가 된다(IssueTokenAsync).
     /// </summary>
     public async Task<AccessGrant?> LogInWithPasswordAsync(string? loginId, string? password, CancellationToken cancellation = default)
     {
@@ -111,18 +114,10 @@ public sealed class AccountService : IAccounts
         if (!_passwords.Verify(password, identity.Password))
             return null;
 
-        DateTime now = Now;
         if (_passwords.NeedsRehash(identity.Password))
-            identity.Password.CopyHashFrom(_passwords.Hash(password, now));
+            identity.Password.CopyHashFrom(_passwords.Hash(password, Now));
 
-        Account account = identity.Account;
-        await db.AccessTokens.Where(t => t.AccountId == account.Id && t.ExpiresAt <= now).ExecuteDeleteAsync(cancellation);
-
-        string accessToken = Secrets.New();
-        db.AccessTokens.Add(NewToken(accessToken, account, now));
-        account.LastLoginAt = now;
-        await db.SaveChangesAsync(cancellation);
-        return new AccessGrant(Info(account), accessToken, _options.AccessTokenLifetime);
+        return await IssueTokenAsync(db, identity.Account, cancellation);
     }
 
     /// <summary>게스트 계정을 만들고 로그인까지 한다(계정, 게스트 키, 첫 접속 토큰을 한 번에 저장한다). nickname 은 Nicknames.Normalize 한 값이어야 한다.</summary>
@@ -152,10 +147,7 @@ public sealed class AccountService : IAccounts
         }
     }
 
-    /// <summary>
-    /// 게스트 키로 로그인해 새 접속 토큰을 준다. 키가 맞지 않으면 null.
-    /// 이 계정의 만료된 토큰은 이때 지운다(토큰 표가 끝없이 늘지 않게).
-    /// </summary>
+    /// <summary>게스트 키로 로그인해 새 접속 토큰을 준다. 키가 맞지 않으면 null. 이 계정의 앞 토큰은 무효가 된다(IssueTokenAsync).</summary>
     public async Task<AccessGrant?> LogInGuestAsync(string? guestKey, CancellationToken cancellation = default)
     {
         if (!Secrets.IsWellFormed(guestKey))
@@ -170,29 +162,25 @@ public sealed class AccountService : IAccounts
         if (account == null)
             return null;
 
-        DateTime now = Now;
-        await db.AccessTokens.Where(t => t.AccountId == account.Id && t.ExpiresAt <= now).ExecuteDeleteAsync(cancellation);
-
-        string accessToken = Secrets.New();
-        db.AccessTokens.Add(NewToken(accessToken, account, now));
-        account.LastLoginAt = now;
-        await db.SaveChangesAsync(cancellation);
-        return new AccessGrant(Info(account), accessToken, _options.AccessTokenLifetime);
+        return await IssueTokenAsync(db, account, cancellation);
     }
 
-    /// <summary>접속 토큰의 계정. 토큰이 없거나 맞지 않거나 만료됐으면 null.</summary>
-    public async Task<AccountInfo?> FindByAccessTokenAsync(string? accessToken, CancellationToken cancellation = default)
+    /// <summary>접속 토큰을 확인한다. 만료된 토큰은 무효 표시가 있어도 Invalid 다(다시 로그인하면 되므로).</summary>
+    public async Task<AccessTokenCheck> CheckAccessTokenAsync(string? accessToken, CancellationToken cancellation = default)
     {
         if (!Secrets.IsWellFormed(accessToken))
-            return null;
+            return AccessTokenCheck.Invalid;
 
         string hash = Secrets.Hash(accessToken!);
         DateTime now = Now;
         await using UsersDbContext db = await _db.CreateDbContextAsync(cancellation);
-        return await db.AccessTokens
+        var token = await db.AccessTokens
             .Where(t => t.TokenHash == hash && t.ExpiresAt > now)
-            .Select(t => new AccountInfo(t.Account.Id, t.Account.PlayerId, t.Account.Nickname))
+            .Select(t => new { t.RevokedAt, Account = new AccountInfo(t.Account.Id, t.Account.PlayerId, t.Account.Nickname) })
             .SingleOrDefaultAsync(cancellation);
+        if (token == null)
+            return AccessTokenCheck.Invalid;
+        return token.RevokedAt == null ? AccessTokenCheck.Valid(token.Account) : AccessTokenCheck.LoggedInElsewhere;
     }
 
     /// <summary>닉네임을 바꾼다. nickname 은 Nicknames.Normalize 한 값이어야 한다. 계정이 없으면 null.</summary>
@@ -215,6 +203,29 @@ public sealed class AccountService : IAccounts
     {
         await using UsersDbContext db = await _db.CreateDbContextAsync(cancellation);
         return await db.AuthIdentities.AnyAsync(i => i.Provider == PasswordProvider && i.Subject == loginId, cancellation);
+    }
+
+    /// <summary>
+    /// 로그인한 account 에 새 접속 토큰을 주고 그 계정의 앞 토큰을 모두 무효로 한다(한 계정은 한 곳에서만).
+    /// 같은 계정의 로그인이 동시에 오면 계정 줄을 잠가(FOR UPDATE) 차례로 처리하므로, 뒤에 끝난 로그인의 토큰만 남는다.
+    /// 이 계정의 만료된 토큰은 이때 지운다(토큰 표가 끝없이 늘지 않게). db 에 기다리던 변경(다시 한 비밀번호 해시)도 같이 저장한다.
+    /// </summary>
+    private async Task<AccessGrant> IssueTokenAsync(UsersDbContext db, Account account, CancellationToken cancellation)
+    {
+        await using IDbContextTransaction transaction = await db.Database.BeginTransactionAsync(cancellation);
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM accounts WHERE id = {account.Id} FOR UPDATE", cancellation);
+
+        DateTime now = Now;
+        await db.AccessTokens.Where(t => t.AccountId == account.Id && t.ExpiresAt <= now).ExecuteDeleteAsync(cancellation);
+        await db.AccessTokens.Where(t => t.AccountId == account.Id && t.RevokedAt == null)
+            .ExecuteUpdateAsync(set => set.SetProperty(t => t.RevokedAt, (DateTime?)now), cancellation);
+
+        string accessToken = Secrets.New();
+        db.AccessTokens.Add(NewToken(accessToken, account, now));
+        account.LastLoginAt = now;
+        await db.SaveChangesAsync(cancellation);
+        await transaction.CommitAsync(cancellation);
+        return new AccessGrant(Info(account), accessToken, _options.AccessTokenLifetime);
     }
 
     /// <summary>account 에 줄 새 접속 토큰 한 줄(값은 해시로만 둔다). 지금부터 UsersOptions.AccessTokenLifetime 동안 쓴다.</summary>

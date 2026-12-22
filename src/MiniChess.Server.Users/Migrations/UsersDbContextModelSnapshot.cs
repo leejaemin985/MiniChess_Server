@@ -46,6 +46,10 @@ namespace MiniChess.Server.Users.Migrations
                         .HasColumnType("datetime(6)")
                         .HasColumnName("expires_at");
 
+                    b.Property<DateTime?>("RevokedAt")
+                        .HasColumnType("datetime(6)")
+                        .HasColumnName("revoked_at");
+
                     b.HasKey("TokenHash");
 
                     b.HasIndex("AccountId");

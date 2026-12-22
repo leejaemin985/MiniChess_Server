@@ -5,6 +5,7 @@ using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
 using MiniChess.Protocol;
 using MiniChess.Protocol.Accounts;
+using MiniChess.Server.Lobby;
 using MiniChess.Server.Users;
 
 namespace MiniChess.Server.Accounts;
@@ -14,14 +15,16 @@ namespace MiniChess.Server.Accounts;
 /// 내 계정, 닉네임 바꾸기. 계정 일은 IAccounts 가 한다.
 ///   - 본문은 봉투 없는 JSON(ProtocolJson.EncodeBody, DecodeBody)이다. 실패는 HTTP 상태와 AccountFailure(AccountErrors 코드)이고, 화면 문구는 클라이언트가 정한다.
 ///   - 아이디는 다듬은 뒤(LoginIds.Normalize) 검사한다. 비밀번호는 받은 그대로 쓴다. 로그인 실패는 없는 아이디와 틀린 비밀번호를 구분하지 않는다(WrongCredentials).
-///   - 내 계정 API 는 헤더 Authorization: Bearer 접속 토큰으로 계정을 찾는다. 없거나 맞지 않거나 만료됐으면 LoginRequired 다.
+///   - 한 계정은 한 곳에서만 로그인한다. 로그인하면 IAccounts 가 그 계정의 앞 접속 토큰을 무효로 하고, 여기서 그 계정이 대기방에 붙어 있던 연결을 닫는다(Matchmaker.SignOut).
+///   - 내 계정 API 는 헤더 Authorization: Bearer 접속 토큰으로 계정을 찾는다. 없거나 맞지 않거나 만료됐으면 LoginRequired,
+///     다른 곳에서 로그인해 무효가 된 토큰이면 LoggedInElsewhere 다.
 ///   - 요청과 답에 비밀 값(비밀번호, 게스트 키, 접속 토큰)이 실리므로 모든 답을 캐시하지 않게 한다(no-store).
 ///     비밀 값과 로그인에 실패한 아이디(비밀번호를 잘못 넣었을 수 있다)는 로그에 남기지 않는다(계정은 닉네임#PlayerId 로 남긴다).
 ///   - 처리 중 예외(DB 연결 실패 등)는 로그에 남기고 본문 없는 500 으로 답한다(예외 내용을 밖에 보이지 않게).
 ///   - 웹 빌드가 다른 주소(페이지 주소)에서 부르므로 이 경로들에만 CORS 를 연다(Authorization, Content-Type 헤더).
 ///   - 주소(IP)별 속도 제한: 계정 만들기(두 수단을 합쳐)는 한 시간에 ServerOptions.SignUpsPerAddressPerHour 개,
 ///     아이디/비밀번호 로그인은 1분에 ServerOptions.PasswordLoginsPerAddressPerMinute 번까지 받는다. 넘으면 TooManyRequests 와 Retry-After(초).
-/// 대기방과 세션의 잠금을 잡지 않는다(DB 를 기다리는 일이다).
+/// DB 를 기다리는 동안 대기방과 세션의 잠금을 잡지 않는다(로그인을 마친 뒤 대기방 연결을 닫을 때만 대기방 잠금을 잠깐 잡는다).
 /// </summary>
 public static class AccountEndpoints
 {
@@ -102,8 +105,8 @@ public static class AccountEndpoints
         return Body(Login(grant));
     }
 
-    /// <summary>아이디/비밀번호로 로그인해 새 접속 토큰을 준다. 없는 아이디거나 비밀번호가 틀리면 WrongCredentials 다.</summary>
-    private static async Task<IResult> PasswordLogInAsync(HttpContext context, IAccounts accounts, CancellationToken cancellation)
+    /// <summary>아이디/비밀번호로 로그인해 새 접속 토큰을 준다. 없는 아이디거나 비밀번호가 틀리면 WrongCredentials 다. 그 계정의 앞 로그인은 끊긴다.</summary>
+    private static async Task<IResult> PasswordLogInAsync(HttpContext context, IAccounts accounts, Matchmaker rooms, CancellationToken cancellation)
     {
         PasswordLoginRequest? request = await ReadAsync<PasswordLoginRequest>(context.Request, cancellation);
         if (request?.LoginId == null || request.Password == null)
@@ -117,6 +120,7 @@ public static class AccountEndpoints
         }
 
         Logger(context).LogInformation("{Account} logged in with a password", grant.Account);
+        rooms.SignOut(grant.Account.PlayerId);
         return Body(Login(grant));
     }
 
@@ -139,8 +143,8 @@ public static class AccountEndpoints
         });
     }
 
-    /// <summary>게스트 키로 로그인해 새 접속 토큰을 준다. 키에 맞는 계정이 없으면 UnknownGuestKey 다.</summary>
-    private static async Task<IResult> GuestLogInAsync(HttpContext context, IAccounts accounts, CancellationToken cancellation)
+    /// <summary>게스트 키로 로그인해 새 접속 토큰을 준다. 키에 맞는 계정이 없으면 UnknownGuestKey 다. 그 계정의 앞 로그인은 끊긴다.</summary>
+    private static async Task<IResult> GuestLogInAsync(HttpContext context, IAccounts accounts, Matchmaker rooms, CancellationToken cancellation)
     {
         GuestLoginRequest? request = await ReadAsync<GuestLoginRequest>(context.Request, cancellation);
         if (request?.GuestKey == null)
@@ -151,20 +155,21 @@ public static class AccountEndpoints
             return Failure(AccountErrors.UnknownGuestKey);
 
         Logger(context).LogInformation("{Account} logged in with a guest key", grant.Account);
+        rooms.SignOut(grant.Account.PlayerId);
         return Body(Login(grant));
     }
 
     private static async Task<IResult> ProfileAsync(HttpContext context, IAccounts accounts, CancellationToken cancellation)
     {
-        AccountInfo? account = await accounts.FindByAccessTokenAsync(BearerToken(context.Request), cancellation);
-        return account == null ? Failure(AccountErrors.LoginRequired) : Body(Profile(account));
+        AccessTokenCheck check = await accounts.CheckAccessTokenAsync(BearerToken(context.Request), cancellation);
+        return check.Account is { } account ? Body(Profile(account)) : Failure(Unusable(check));
     }
 
     private static async Task<IResult> ChangeNicknameAsync(HttpContext context, IAccounts accounts, CancellationToken cancellation)
     {
-        AccountInfo? account = await accounts.FindByAccessTokenAsync(BearerToken(context.Request), cancellation);
-        if (account == null)
-            return Failure(AccountErrors.LoginRequired);
+        AccessTokenCheck check = await accounts.CheckAccessTokenAsync(BearerToken(context.Request), cancellation);
+        if (check.Account is not { } account)
+            return Failure(Unusable(check));
 
         NicknameChangeRequest? request = await ReadAsync<NicknameChangeRequest>(context.Request, cancellation);
         if (request?.Nickname == null)
@@ -180,6 +185,10 @@ public static class AccountEndpoints
         Logger(context).LogInformation("{Account} renamed to {Nickname}", account, changed.Nickname);
         return Body(Profile(changed));
     }
+
+    /// <summary>쓸 수 없는 접속 토큰의 실패 코드: 다른 곳에서 로그인해 무효가 됐으면 LoggedInElsewhere, 아니면 LoginRequired.</summary>
+    private static string Unusable(AccessTokenCheck check) =>
+        check.Status == AccessTokenStatus.LoggedInElsewhere ? AccountErrors.LoggedInElsewhere : AccountErrors.LoginRequired;
 
     private static AccountProfile Profile(AccountInfo account) => new() { PlayerId = account.PlayerId, Nickname = account.Nickname };
 
