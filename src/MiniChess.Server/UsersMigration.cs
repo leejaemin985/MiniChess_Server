@@ -5,7 +5,7 @@ namespace MiniChess.Server;
 
 /// <summary>
 /// 서버가 접속을 받기 전에(StartingAsync 는 웹 서버가 열리기 전에 끝난다) 사용자 DB 를 최신 마이그레이션까지 올린다.
-/// 연결 문자열이 없거나 DB 에 연결하지 못하면 예외가 나 서버가 시작하지 않는다(DB 없이 도는 방식은 두지 않는다).
+/// 접속 설정이 빠졌거나 DB 에 연결하지 못하면 예외가 나 서버가 시작하지 않는다(DB 없이 도는 방식은 두지 않는다).
 /// </summary>
 public sealed class UsersMigration : IHostedLifecycleService
 {

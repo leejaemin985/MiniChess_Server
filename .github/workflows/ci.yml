@@ -25,7 +25,11 @@ jobs:
           --health-timeout=5s
           --health-retries=30
     env:
-      ConnectionStrings__Users: Server=127.0.0.1;Port=3306;Database=minichess;User ID=root;Password=ci-root
+      UsersDb__Server: 127.0.0.1
+      UsersDb__Port: 3306
+      UsersDb__Database: minichess
+      UsersDb__User: root
+      UsersDb__Password: ci-root
 
     steps:
       - uses: actions/checkout@v4

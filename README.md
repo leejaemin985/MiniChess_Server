@@ -23,7 +23,7 @@
 
 | 폴더 | 책임 | 먼저 볼 타입 |
 |---|---|---|
-| `src/MiniChess.Server/` | 진입점과 운영 설정. 끝점(`/ws`, `/game`, `/rooms`, `/status`, 계정 API 는 `Accounts/`), 프록시가 보낸 클라이언트 주소, 콘솔과 파일 로그, 사용자 DB 연결과 시작 때의 마이그레이션, 서버 종료 순서 | `Program.cs`, `appsettings.json`, `ServerOptions`, `LogOptions`, `UsersMigration` |
+| `src/MiniChess.Server/` | 진입점과 운영 설정. 끝점(`/ws`, `/game`, `/rooms`, `/status`, 계정 API 는 `Accounts/`), 프록시가 보낸 클라이언트 주소, 콘솔과 파일 로그, 비밀 설정 파일(`.env`) 읽기, 사용자 DB 연결과 시작 때의 마이그레이션, 서버 종료 순서 | `Program.cs`, `appsettings.json`, `ServerOptions`, `LogOptions`, `EnvFile`, `UsersMigration` |
 | `src/MiniChess.Server/Entry/` | 연결 하나의 입구와 수명. 연결 목록(연결 수 제한), 첫 메시지 검사, 로비 연결과 인게임 연결의 메시지 루프 | `ClientEntry`, `EntryCheck`, `ConnectionRegistry`, `LobbyEntry`, `GameEntry`, `SeatMessages` |
 | `src/MiniChess.Server/Connections/` | WebSocket 연결 하나: 받기(무응답 제한), 보내기 큐, Debug 로그의 비밀 값 가림. 대기방과 세션에는 `IGameClient` 로 넘어간다 | `PlayerConnection` |
 | `src/MiniChess.Server/Lobby/` | 대기방 규칙, 방 목록과 서버 자리 대기열 | `Matchmaker`, `RoomRegistry`, `Room`(`RoomSeat`), `LobbyOptions` |
@@ -34,8 +34,9 @@
 | `.config/dotnet-tools.json` | 마이그레이션 도구(`dotnet ef`). `dotnet tool restore` 로 받는다 | |
 | `Core/` | 서브모듈(`MiniChess_Core`). 이 저장소에서 고치지 않는다 | |
 | `StartServer.bat` | 같은 네트워크(LAN)에서 열기. 포트 5055, 주소 `ws://<이 PC IP>:5055/ws` | |
+| `.env.example` | 개발 PC 의 비밀 설정 파일(`.env`)의 틀. `.env` 로 복사해 채운다(4장 "사용자 DB") | |
 
-- 확인: `dotnet test MiniChess.Server.sln`(세 테스트 프로젝트). 사용자 DB 테스트는 MySQL 이 있어야 돈다(4장 "사용자 DB"). `StartServer.bat` 으로 서버를 켜 둔 동안은 `src/MiniChess.Server/bin` 이 잠기므로, 테스트 프로젝트마다 `-o <저장소 밖 폴더>` 로 빌드하고 돌린다.
+- 확인: `dotnet test MiniChess.Server.sln`(세 테스트 프로젝트). 사용자 DB 테스트는 MySQL 이 있어야 돈다(4장 "사용자 DB"). `StartServer.bat` 으로 서버를 켜 둔 동안은 `src/MiniChess.Server/bin` 이 잠기므로, 테스트 프로젝트마다 `-o artifacts/<이름>`(git 제외 폴더)으로 빌드하고 돌린다. `.env` 는 빌드 폴더에서 위로 찾으므로 저장소 밖에 빌드하면 찾지 못한다.
 - main 에 push 하거나 PR 을 올리면 GitHub Actions(`.github/workflows/ci.yml`)가 서브모듈까지 받고 MySQL 컨테이너를 띄워 빌드와 테스트를 돌리며, 빌드 경고도 실패로 본다.
 - 클라이언트 쪽 짝은 Unity 저장소(`MiniChess_unity`)의 `Assets/Scripts/Client/Logic/Network/`(`OnlineMatchClient`, `ServerConnection`, Unity 없이 테스트한다)와 `Assets/Scripts/Client/Network/RoomListClient` 다.
 
@@ -163,19 +164,26 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 
 ### 사용자 DB (MySQL)
 계정, 로그인 수단(아이디, 게스트 키의 해시), 비밀번호 해시, 접속 토큰의 해시를 둔다. 표의 모양은 `UsersDbContext` 요약 주석, 계정과 로그인 규칙은 `AccountService` 요약 주석이 기준이다.
-- **연결 문자열**: `ConnectionStrings:Users`. 비밀이라 `appsettings.json` 과 저장소에 두지 않는다. 개발 PC 는 서버 프로젝트의 user-secrets(`dotnet user-secrets set "ConnectionStrings:Users" "Server=localhost;Port=3306;Database=minichess;User ID=...;Password=..." --project src/MiniChess.Server`, Development 환경에서만 읽힌다. `StartServer.bat` 은 Development 다), 운영은 환경 변수 `ConnectionStrings__Users` 에 넣는다.
-- **비밀번호 페퍼**: `PasswordPeppers:<번호>` = 32바이트 이상 난수의 base64. 연결 문자열처럼 비밀이라 `appsettings.json`, 저장소, DB 에 두지 않는다. 개발 PC 는 user-secrets(`dotnet user-secrets set "PasswordPeppers:1" "<base64>" --project src/MiniChess.Server`. 값은 화면에 출력하지 않고 만든다), 운영은 환경 변수 `PasswordPeppers__1` 에 넣는다. 없거나 짧으면 서버가 시작하지 않는다.
+- **비밀 설정 파일(`.env`)**: DB 접속 정보와 비밀번호 페퍼는 비밀이라 `appsettings.json` 과 저장소에 두지 않는다. 개발 PC 는 저장소 맨 위의 `.env` 에 둔다(`.env.example` 을 복사해 채운다. `.gitignore` 에 있어 git 에 올라가지 않는다).
+  - 서버와 사용자 DB 테스트가 시작할 때 읽어 환경 변수로 넣는다(`EnvFile`, 형식은 그 요약 주석). 이름은 환경 변수 이름 그대로다(설정 키의 `:` 는 `__`).
+  - 이미 있는 환경 변수가 이긴다. 운영은 저장소가 없어 `.env` 를 찾지 않으므로 같은 이름의 환경 변수로 넣는다. CI 도 환경 변수로 넣는다.
+  - 값을 바꾸면 서버를 다시 켠다. `.env` 의 값은 화면이나 로그에 출력하지 않는다.
+- **DB 접속**: 항목마다 한 줄인 `UsersDb__Server`, `UsersDb__Port`(없으면 MySQL 기본 포트), `UsersDb__Database`, `UsersDb__User`, `UsersDb__Password`(설정 키 `UsersDb:<항목>`). 서버가 이것으로 연결 문자열을 만든다(`UsersDatabase.ConnectionString`).
+  - 그 밖의 MySQL 연결 옵션(MySqlConnector 의 연결 문자열 이름)도 `UsersDb__<옵션>` 한 줄로 더한다. 예: 관리형 DB 의 암호화 연결은 `UsersDb__SslMode=Required`.
+  - 꼭 있어야 하는 항목이 빠졌거나 연결 옵션이 아닌 이름이 있으면 서버가 그 이름을 알리고 시작하지 않는다.
+  - MySQL 쪽 비밀번호(`ALTER USER`)를 바꾸면 `UsersDb__Password` 도 같이 바꾼다.
+- **비밀번호 페퍼**: `PasswordPeppers__<번호>`(설정 키 `PasswordPeppers:<번호>`) = 32바이트 이상 난수의 base64. DB 에도 두지 않는다. 값은 화면에 출력하지 않고 만들어 넣는다. 없거나 짧으면 서버가 시작하지 않는다.
   - 새 해시는 가장 큰 번호의 페퍼를 쓰고, 해시마다 쓴 번호가 DB 에 남는다. 페퍼를 바꿀 때는 새 번호를 더한다(옛 번호는 지우지 않는다). 옛 번호의 계정은 다음 로그인 때 새 번호로 다시 저장된다. 쓴 번호를 지우거나 값을 바꾸면 그 계정들은 로그인하지 못한다(로그인이 500 과 오류 로그로 드러난다).
   - 서버마다(개발 PC, 운영) 페퍼가 다르므로 DB 를 다른 서버로 옮기면 페퍼도 같이 옮긴다.
-- **시작할 때**: `UsersMigration` 이 웹 서버가 열리기 전에 DB 를 최신 마이그레이션까지 올린다(DB 가 없으면 만든다). 연결 문자열이 없거나 연결하지 못하면 서버가 시작하지 않는다. `StartServer.bat` 은 서버를 켜기 전에 MySQL 의 Windows 서비스(파일 안의 `MYSQL_SERVICE`)가 도는지 보고, 꺼져 있으면 켠다(관리자 권한이 필요하다).
-- **새 개발 PC**: MySQL(8.0 이상)에 DB 와 전용 계정을 만들고(아래), 위 user-secrets 를 넣는다. 테스트는 실행마다 `minichess_test_` 로 시작하는 DB 를 만들고 지우므로 그 이름에도 권한을 준다.
+- **시작할 때**: `UsersMigration` 이 웹 서버가 열리기 전에 DB 를 최신 마이그레이션까지 올린다(DB 가 없으면 만든다). 접속 설정이 빠졌거나 연결하지 못하면 서버가 시작하지 않는다. `StartServer.bat` 은 서버를 켜기 전에 MySQL 의 Windows 서비스(파일 안의 `MYSQL_SERVICE`)가 도는지 보고, 꺼져 있으면 켠다(관리자 권한이 필요하다).
+- **새 개발 PC**: MySQL(8.0 이상)에 DB 와 전용 계정을 만들고(아래), 위 `.env` 를 채운다. 테스트는 실행마다 `minichess_test_` 로 시작하는 DB 를 만들고 지우므로 그 이름에도 권한을 준다.
   ```sql
   CREATE DATABASE IF NOT EXISTS minichess CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
   CREATE USER IF NOT EXISTS 'minichess'@'localhost' IDENTIFIED BY '<비밀번호>';
   GRANT ALL PRIVILEGES ON `minichess`.* TO 'minichess'@'localhost';
   GRANT ALL PRIVILEGES ON `minichess\_test\_%`.* TO 'minichess'@'localhost';
   ```
-- **테스트**: `MiniChess.Server.Users.Tests` 는 서버와 같은 연결 문자열(user-secrets 나 환경 변수)을 읽어 DB 이름만 바꿔 쓴다. 연결 문자열이 없으면 무엇을 넣어야 하는지 알리며 실패한다(건너뛰지 않는다). 서버 테스트(`MiniChess.Server.Tests`)는 DB 를 쓰지 않는다(`ServerFactory` 가 `UsersMigration` 을 뺀다).
+- **테스트**: `MiniChess.Server.Users.Tests` 는 서버와 같은 접속 설정(`.env` 나 환경 변수)을 읽어 DB 이름만 바꿔 쓴다. 접속 설정이 없으면 무엇을 넣어야 하는지 알리며 실패한다(건너뛰지 않는다). 서버 테스트(`MiniChess.Server.Tests`)는 DB 를 쓰지 않는다(`ServerFactory` 가 `UsersMigration` 을 뺀다).
 
 ### 운영 설정 (`appsettings.json` 의 `MiniChess` 절)
 서버 관리자가 바꾸는 값이다. 지금 값과 한 줄 설명은 `appsettings.json` 에 있다. 바꾼 뒤 서버를 다시 켠다. 명령줄(`--MiniChess:GameHost:MaxSessions=200`)이나 환경 변수(`MiniChess__GameHost__MaxSessions=200`)로도 덮어쓸 수 있다.
@@ -236,6 +244,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `PasswordHasherTests` | 비밀번호 해시(DB 없음): 해시마다 새 솔트, 페퍼가 다르면 맞지 않음, 저장한 페퍼 번호와 반복 횟수로 확인, 다시 해시할 조건, 페퍼 검사 |
 | `AccountServiceTests` | 아이디/비밀번호 계정 만들기(해시만 저장, 쓰는 아이디, 동시에 같은 아이디), 비밀번호 로그인(틀린 비밀번호, 페퍼, 페퍼를 바꾼 뒤 다시 해시), 게스트 계정 만들기, 게스트 키로 로그인, 접속 토큰으로 찾기와 만료, 만료된 토큰 지우기, 닉네임 규칙과 바꾸기, 비밀 값은 해시로만 저장 |
 | `MigrationTests` | 모델을 바꾸고 마이그레이션을 만들지 않았는지(DB 없이 돈다) |
+| `UsersDatabaseTests` | DB 접속 설정(`UsersDb` 절)으로 연결 문자열 만들기: 항목과 그 밖의 연결 옵션, 빠진 항목, 틀린 이름의 값을 드러내지 않음(DB 없이 돈다) |
 
 `tests/MiniChess.Server.Tests/`: 서버 프로젝트의 테스트.
 
@@ -244,6 +253,7 @@ Ctrl+C 등으로 서버를 끄면 연결이 끊기기 전에 아래를 차례로
 | `MatchmakerTests` | 가짜 연결, 가짜 시계 | 대기방 규칙 전부: 입장, 준비와 배정, 준비 풀림, 복귀(그 자리의 계정만, 지금 닉네임으로)와 복귀 시간, 서버 자리 대기열, 퇴장, 방 목록, 서버 종료 |
 | `ConnectionRegistryTests` | 가짜 연결 | 연결 수 제한(전체, 주소별), 서버 종료 때 남은 연결 정리 |
 | `PlayerConnectionTests` | 가짜 소켓 | 보내기 큐, 거절에 쓰는 코드, Debug 로그의 비밀 값 가림 |
+| `EnvFileTests` | 임시 파일 | 비밀 설정 파일(`.env`) 읽기: 줄 형식, 따옴표와 특수 문자, 이미 있는 환경 변수, 형식 오류에 줄 내용을 드러내지 않음 |
 | `CommentRuleTests` | 소스 파일 읽기 | 주석 규칙(9장) 중 기계적으로 찾을 수 있는 것 |
 | `ClientEntryTests` | WebSocket | 연결 수 제한, 첫 메시지 제한 시간, 프록시가 보낸 클라이언트 주소, `/status`, `/rooms` 와 CORS |
 | `LobbyTests` | WebSocket | 참가 검사(로그인 포함), 접속 토큰의 계정으로 입장, 대기방 입장과 준비, 경기 배정, 가득 찬 서버 |

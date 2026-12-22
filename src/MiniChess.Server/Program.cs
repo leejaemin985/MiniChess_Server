@@ -13,6 +13,8 @@ using MiniChess.Server.Users;
 using Serilog;
 using Serilog.Extensions.Logging;
 
+// 개발 PC 의 비밀 설정(저장소 맨 위의 .env)을 환경 변수로 넣는다. 설정을 읽기 전에 해야 한다(EnvFile).
+EnvFile.Load();
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
 // 한 줄 로그 + 시각. 접속/끊김, 세션 생성과 종료, 명령 결과가 남는다. 콘솔과 파일(Log 절)에 같은 수준으로 남는다.
@@ -35,7 +37,7 @@ builder.Services.AddSingleton(services => Settings<LobbyOptions>(services, "Lobb
 builder.Services.AddSingleton(services => Settings<LogOptions>(services, "Log"));
 builder.Services.AddSingleton(services => Settings<UsersOptions>(services, "Users"));
 
-// 사용자 DB(MySQL). 연결 문자열은 비밀이라 ConnectionStrings:Users 에 둔다(개발 PC 는 user-secrets, 운영은 환경 변수. README "사용자 DB").
+// 사용자 DB(MySQL). 접속 정보(주소, 계정, 비밀번호)는 비밀이라 UsersDb 절에 항목마다 둔다(개발 PC 는 .env, 운영은 환경 변수. README "사용자 DB").
 // 서버가 접속을 받기 전에 스키마를 최신으로 올리고(UsersMigration), DB 에 연결하지 못하면 시작하지 않는다.
 builder.Services.AddDbContextFactory<UsersDbContext>((services, options) => UsersDatabase.Configure(options, UsersConnectionString(services)));
 builder.Services.AddHostedService<UsersMigration>();
@@ -172,20 +174,24 @@ static ILoggerProvider FileLog(LogOptions options)
     return new SerilogLoggerProvider(logger, dispose: true);
 }
 
-// 사용자 DB 연결 문자열(ConnectionStrings:Users). 없으면 어디에 넣는지 알려 주고 멈춘다.
+// 사용자 DB 연결 문자열(UsersDb 절, UsersDatabase.ConnectionString). 빠졌거나 틀린 항목이 있으면 어디에 넣는지 알려 주고 멈춘다.
 static string UsersConnectionString(IServiceProvider services)
 {
-    string? connectionString = services.GetRequiredService<IConfiguration>().GetConnectionString("Users");
-    if (string.IsNullOrWhiteSpace(connectionString))
-        throw new InvalidOperationException("사용자 DB 연결 문자열 ConnectionStrings:Users 가 없다. 개발 PC 는 user-secrets, 운영은 환경 변수 ConnectionStrings__Users 에 넣는다(README \"사용자 DB\")");
-    return connectionString;
+    try
+    {
+        return UsersDatabase.ConnectionString(services.GetRequiredService<IConfiguration>());
+    }
+    catch (ArgumentException e)
+    {
+        throw new InvalidOperationException($"{e.Message}. 개발 PC 는 저장소 맨 위의 .env(.env.example 참고), 운영은 환경 변수에 UsersDb__Server 처럼 넣는다(README \"사용자 DB\")", e);
+    }
 }
 
 // 비밀번호 해시(PasswordHasher). 페퍼는 PasswordPeppers:<번호> = 32바이트 이상 난수의 base64 이고, 새 해시는 가장 큰 번호를 쓴다.
 // 없거나 형식이 틀리면 어디에 넣는지 알려 주고 멈춘다. 이미 쓴 번호의 키는 지우거나 바꾸지 않는다(그 번호로 저장한 계정이 로그인하지 못한다).
 static PasswordHasher PasswordHasherFrom(IConfiguration configuration)
 {
-    const string where = "개발 PC 는 user-secrets, 운영은 환경 변수 PasswordPeppers__1 에 32바이트 이상 난수의 base64 를 넣는다(README \"사용자 DB\")";
+    const string where = "개발 PC 는 저장소 맨 위의 .env(.env.example 참고), 운영은 환경 변수에 PasswordPeppers__1 로 32바이트 이상 난수의 base64 를 넣는다(README \"사용자 DB\")";
     var peppers = new Dictionary<int, byte[]>();
     foreach (IConfigurationSection pepper in configuration.GetSection("PasswordPeppers").GetChildren())
     {

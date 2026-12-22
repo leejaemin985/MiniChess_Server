@@ -2,7 +2,7 @@ namespace MiniChess.Server.Users;
 
 /// <summary>
 /// 사용자 계층 운영 설정. 서버에서는 appsettings.json 의 "MiniChess:Users" 절에서 바꾼다.
-/// DB 연결 문자열은 비밀이라 여기 두지 않는다(ConnectionStrings:Users, README "사용자 DB").
+/// DB 접속 정보는 비밀이라 여기 두지 않는다(UsersDb 절, UsersDatabase.ConnectionString, README "사용자 DB").
 /// </summary>
 public sealed class UsersOptions
 {

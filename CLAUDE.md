@@ -12,8 +12,8 @@
 ## 확인 명령
 
 - `dotnet test MiniChess.Server.sln`. push 하면 CI 가 빌드(경고도 실패)와 테스트를 돌린다.
-- 서버 실행과 사용자 DB 테스트(`MiniChess.Server.Users.Tests`)에는 MySQL 과 연결 문자열(user-secrets `ConnectionStrings:Users`)이 필요하고, 서버 실행에는 비밀번호 페퍼(user-secrets `PasswordPeppers:1`)도 필요하다(README "사용자 DB"). 연결 문자열의 비밀번호와 페퍼 값은 출력하지 않는다.
-- 사용자가 `StartServer.bat`(포트 5055)으로 서버를 켜 두면 `src/MiniChess.Server/bin` 이 잠긴다(MSB3027). 그 서버는 요청 없이 끄지 않는다. 테스트 프로젝트마다 `-o <저장소 밖 폴더>` 로 빌드하고 `--no-build` 로 돌린다.
+- 서버 실행과 사용자 DB 테스트(`MiniChess.Server.Users.Tests`)에는 MySQL 과 접속 설정(저장소 맨 위 `.env` 의 `UsersDb__*`)이 필요하고, 서버 실행에는 비밀번호 페퍼(`.env` 의 `PasswordPeppers__1`)도 필요하다(README "사용자 DB"). `.env` 를 통째로 읽거나 출력하지 않고, DB 비밀번호와 페퍼 값은 출력하지 않는다.
+- 사용자가 `StartServer.bat`(포트 5055)으로 서버를 켜 두면 `src/MiniChess.Server/bin` 이 잠긴다(MSB3027). 그 서버는 요청 없이 끄지 않는다. 테스트 프로젝트마다 `-o artifacts/<이름>`(git 제외 폴더)으로 빌드하고 그 dll 을 `dotnet test` 로 돌린다. 저장소 밖에 빌드하면 `.env` 를 찾지 못한다.
 
 ## 작업 규칙
 
