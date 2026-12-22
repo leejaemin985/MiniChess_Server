@@ -23,6 +23,8 @@ public sealed class ServerFactory : WebApplicationFactory<Program>
         {
             ["Logging:LogLevel:Default"] = "Warning",
             ["MiniChess:Log:Folder"] = "",
+            // 서버는 페퍼 없이 시작하지 않는다. 계정은 가짜라 이 값으로 해시하지는 않는다.
+            ["PasswordPeppers:1"] = Convert.ToBase64String(new byte[PasswordHasher.MinPepperBytes]),
         }));
         builder.ConfigureServices(services =>
         {

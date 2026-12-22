@@ -39,6 +39,8 @@ builder.Services.AddSingleton(services => Settings<UsersOptions>(services, "User
 // 서버가 접속을 받기 전에 스키마를 최신으로 올리고(UsersMigration), DB 에 연결하지 못하면 시작하지 않는다.
 builder.Services.AddDbContextFactory<UsersDbContext>((services, options) => UsersDatabase.Configure(options, UsersConnectionString(services)));
 builder.Services.AddHostedService<UsersMigration>();
+// 비밀번호 해시의 페퍼(서버 비밀 키)도 비밀이라 DB 와 appsettings 에 두지 않고 PasswordPeppers:<번호> 에 둔다(README "사용자 DB"). 없으면 시작하지 않는다.
+builder.Services.AddSingleton(services => PasswordHasherFrom(services.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<IAccounts, AccountService>();
 AccountEndpoints.AddServices(builder.Services);
 
@@ -71,7 +73,8 @@ app.UseRateLimiter();
 
 // 서버를 끌 때(Ctrl+C 등): 연결이 끊기기 전에 대기방을 닫고(방에 있던 연결도 닫음), 남은 경기를 승자 없이 끝내고,
 // 마지막으로 남은 연결(첫 메시지 전 등)을 닫는다. 이렇게 하지 않으면 서버가 연결을 끊는 순서대로 먼저 끊긴 쪽이 진다.
-// 여기서 미리 만들어 두므로 설정 오류도 시작할 때 드러난다.
+// 여기서 미리 만들어 두므로 설정 오류도 시작할 때 드러난다(비밀번호 페퍼도 같이 확인한다).
+app.Services.GetRequiredService<PasswordHasher>();
 Matchmaker matchmaker = app.Services.GetRequiredService<Matchmaker>();
 GameHost games = app.Services.GetRequiredService<GameHost>();
 ConnectionRegistry connections = app.Services.GetRequiredService<ConnectionRegistry>();
@@ -100,7 +103,7 @@ app.MapGet("/" + ProtocolInfo.RoomsPath, (HttpContext context, Matchmaker rooms)
     })
     .RequireCors(RoomListCors);
 
-// 계정 HTTP API(Protocol 의 Accounts): 게스트 계정 만들기, 게스트 키로 로그인, 내 계정, 닉네임 바꾸기. 규칙은 AccountEndpoints 요약 주석.
+// 계정 HTTP API(Protocol 의 Accounts): 아이디/비밀번호와 게스트의 계정 만들기와 로그인, 내 계정, 닉네임 바꾸기. 규칙은 AccountEndpoints 요약 주석.
 AccountEndpoints.Map(app);
 
 // 클라이언트 접속 지점(WebSocket). 메시지 형식은 MiniChess.Protocol.ProtocolJson 참고. 연결 하나의 처리는 ClientEntry 가 맡는다.
@@ -176,6 +179,38 @@ static string UsersConnectionString(IServiceProvider services)
     if (string.IsNullOrWhiteSpace(connectionString))
         throw new InvalidOperationException("사용자 DB 연결 문자열 ConnectionStrings:Users 가 없다. 개발 PC 는 user-secrets, 운영은 환경 변수 ConnectionStrings__Users 에 넣는다(README \"사용자 DB\")");
     return connectionString;
+}
+
+// 비밀번호 해시(PasswordHasher). 페퍼는 PasswordPeppers:<번호> = 32바이트 이상 난수의 base64 이고, 새 해시는 가장 큰 번호를 쓴다.
+// 없거나 형식이 틀리면 어디에 넣는지 알려 주고 멈춘다. 이미 쓴 번호의 키는 지우거나 바꾸지 않는다(그 번호로 저장한 계정이 로그인하지 못한다).
+static PasswordHasher PasswordHasherFrom(IConfiguration configuration)
+{
+    const string where = "개발 PC 는 user-secrets, 운영은 환경 변수 PasswordPeppers__1 에 32바이트 이상 난수의 base64 를 넣는다(README \"사용자 DB\")";
+    var peppers = new Dictionary<int, byte[]>();
+    foreach (IConfigurationSection pepper in configuration.GetSection("PasswordPeppers").GetChildren())
+    {
+        if (!int.TryParse(pepper.Key, out int id))
+            throw new InvalidOperationException($"PasswordPeppers 의 키 \"{pepper.Key}\" 는 번호여야 한다. {where}");
+        try
+        {
+            peppers[id] = Convert.FromBase64String(pepper.Value ?? "");
+        }
+        catch (FormatException)
+        {
+            throw new InvalidOperationException($"PasswordPeppers:{id} 가 base64 가 아니다. {where}");
+        }
+    }
+
+    if (peppers.Count == 0)
+        throw new InvalidOperationException($"비밀번호 페퍼 PasswordPeppers:1 이 없다. {where}");
+    try
+    {
+        return new PasswordHasher(peppers);
+    }
+    catch (ArgumentException e)
+    {
+        throw new InvalidOperationException($"{e.Message}. {where}", e);
+    }
 }
 
 // appsettings 의 "MiniChess:{section}" 절을 설정 객체에 읽어 넣는다. 오타 난 항목은 무시하지 않고 오류로 알린다.

@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
 using MiniChess.Protocol;
 using MiniChess.Protocol.Accounts;
 using MiniChess.Server.Tests.Support;
@@ -11,8 +12,9 @@ using static MiniChess.Server.Tests.Support.MatchSteps;
 namespace MiniChess.Server.Tests;
 
 /// <summary>
-/// 계정 HTTP API(AccountEndpoints): 게스트 계정 만들기와 로그인, 내 계정, 닉네임 바꾸기, 실패 코드와 HTTP 상태, 주소별 속도 제한, CORS, 캐시 금지.
+/// 계정 HTTP API(AccountEndpoints): 아이디/비밀번호와 게스트의 계정 만들기와 로그인, 내 계정, 닉네임 바꾸기, 실패 코드와 HTTP 상태, 주소별 속도 제한, CORS, 캐시 금지.
 /// 계정은 메모리 가짜(FakeAccounts)다. 해시 저장, 만료 같은 실제 규칙은 MiniChess.Server.Users.Tests 가 본다.
+/// 가짜 계정 목록은 테스트 서버끼리 같이 쓰므로 테스트마다 다른 아이디를 쓴다.
 /// </summary>
 public class AccountEndpointsTests : IClassFixture<ServerFactory>
 {
@@ -54,6 +56,68 @@ public class AccountEndpointsTests : IClassFixture<ServerFactory>
         Assert.Equal(signUp.PlayerId, MyPlayerId(await lobby.NextAsync("RoomState")));
     }
 
+    // 아이디/비밀번호 계정을 만들면 바로 로그인된다(아이디는 다듬어 소문자로, 첫 닉네임은 아이디). 대소문자만 다른 아이디로도 로그인하고,
+    // 같은 계정의 새 토큰으로 내 계정을 보고 대기방에 들어간다. 답은 캐시하지 않게 한다.
+    [Fact]
+    public async Task PasswordSignUp_ThenLogIn_AndUseTheTokenForTheProfileAndTheLobby()
+    {
+        HttpClient http = _server.CreateClient();
+
+        using HttpResponseMessage created = await PostAsync(http, ProtocolInfo.PasswordSignUpPath, new PasswordSignUpRequest { LoginId = " Hong12 ", Password = "secret pass" });
+        LoginResponse signUp = await ReadAsync<LoginResponse>(created, HttpStatusCode.OK);
+        Assert.Equal("hong12", signUp.Nickname);
+        Assert.Equal(PlayerIds.Length, signUp.PlayerId.Length);
+        Assert.Equal((int)FakeAccounts.Lifetime.TotalSeconds, signUp.ExpiresInSeconds);
+        Assert.True(created.Headers.CacheControl?.NoStore);
+
+        using HttpResponseMessage loggedIn = await PostAsync(http, ProtocolInfo.PasswordLoginPath, new PasswordLoginRequest { LoginId = "HONG12", Password = "secret pass" });
+        LoginResponse login = await ReadAsync<LoginResponse>(loggedIn, HttpStatusCode.OK);
+        Assert.Equal((signUp.PlayerId, "hong12"), (login.PlayerId, login.Nickname));
+        Assert.NotEqual(signUp.AccessToken, login.AccessToken);
+        Assert.True(loggedIn.Headers.CacheControl?.NoStore);
+
+        using HttpResponseMessage me = await SendAsync(http, HttpMethod.Get, ProtocolInfo.ProfilePath, login.AccessToken);
+        Assert.Equal((signUp.PlayerId, "hong12"), Of(await ReadAsync<AccountProfile>(me, HttpStatusCode.OK)));
+
+        await using TestClient lobby = await TestClient.ConnectAsync(_server);
+        await lobby.SendAsync(Join(MatchMode.CreateRoom, accessToken: login.AccessToken));
+        Assert.Equal(signUp.PlayerId, MyPlayerId(await lobby.NextAsync("RoomState")));
+    }
+
+    // 아이디/비밀번호의 실패: 값이 빠진 본문, 규칙에 맞지 않는 아이디나 비밀번호, 이미 쓰는 아이디(대소문자만 달라도), 틀린 비밀번호, 없는 아이디.
+    // 틀린 비밀번호와 없는 아이디는 같은 코드다.
+    [Fact]
+    public async Task PasswordFailures_ComeWithAStatusAndACode()
+    {
+        HttpClient http = _server.CreateClient();
+        await ReadAsync<LoginResponse>(await PostAsync(http, ProtocolInfo.PasswordSignUpPath, new PasswordSignUpRequest { LoginId = "taken01", Password = "password1" }), HttpStatusCode.OK);
+
+        await AssertFailureAsync(await PostTextAsync(http, ProtocolInfo.PasswordSignUpPath, "{\"LoginId\":\"someone\"}"), AccountErrors.InvalidRequest);
+        await AssertFailureAsync(await PostAsync(http, ProtocolInfo.PasswordSignUpPath, new PasswordSignUpRequest { LoginId = "abc", Password = "password1" }), AccountErrors.InvalidLoginId);
+        await AssertFailureAsync(await PostAsync(http, ProtocolInfo.PasswordSignUpPath, new PasswordSignUpRequest { LoginId = "홍길동님", Password = "password1" }), AccountErrors.InvalidLoginId);
+        await AssertFailureAsync(await PostAsync(http, ProtocolInfo.PasswordSignUpPath, new PasswordSignUpRequest { LoginId = "someone", Password = "short" }), AccountErrors.InvalidPassword);
+        await AssertFailureAsync(await PostAsync(http, ProtocolInfo.PasswordSignUpPath, new PasswordSignUpRequest { LoginId = "TAKEN01", Password = "password2" }), AccountErrors.LoginIdTaken);
+
+        await AssertFailureAsync(await PostTextAsync(http, ProtocolInfo.PasswordLoginPath, "{\"Password\":\"password1\"}"), AccountErrors.InvalidRequest);
+        await AssertFailureAsync(await PostAsync(http, ProtocolInfo.PasswordLoginPath, new PasswordLoginRequest { LoginId = "taken01", Password = "password2" }), AccountErrors.WrongCredentials);
+        await AssertFailureAsync(await PostAsync(http, ProtocolInfo.PasswordLoginPath, new PasswordLoginRequest { LoginId = "nobody01", Password = "password1" }), AccountErrors.WrongCredentials);
+    }
+
+    // 아이디/비밀번호 로그인은 주소마다 1분에 정한 수까지 받는다(성공도 센다). 넘으면 맞는 비밀번호여도 TooManyRequests 와 Retry-After 다.
+    [Fact]
+    public async Task PasswordLogin_IsLimitedPerAddress()
+    {
+        HttpClient http = _server.With(server: options => options.PasswordLoginsPerAddressPerMinute = 2, remoteAddress: Address).CreateClient();
+        await ReadAsync<LoginResponse>(await PostAsync(http, ProtocolInfo.PasswordSignUpPath, new PasswordSignUpRequest { LoginId = "limited01", Password = "password1" }), HttpStatusCode.OK);
+        await AssertFailureAsync(await PostAsync(http, ProtocolInfo.PasswordLoginPath, new PasswordLoginRequest { LoginId = "limited01", Password = "wrong pass" }), AccountErrors.WrongCredentials);
+        await ReadAsync<LoginResponse>(await PostAsync(http, ProtocolInfo.PasswordLoginPath, new PasswordLoginRequest { LoginId = "limited01", Password = "password1" }), HttpStatusCode.OK);
+
+        using HttpResponseMessage refused = await PostAsync(http, ProtocolInfo.PasswordLoginPath, new PasswordLoginRequest { LoginId = "limited01", Password = "password1" });
+
+        await AssertFailureAsync(refused, AccountErrors.TooManyRequests);
+        Assert.True(int.Parse(Assert.Single(refused.Headers.GetValues("Retry-After"))) > 0);
+    }
+
     // 닉네임을 바꾸면 내 계정과 그 뒤의 대기방에 새 닉네임이 보인다. 규칙에 맞지 않는 닉네임은 InvalidNickname 이다.
     [Fact]
     public async Task ChangeNickname_RenamesTheAccount()
@@ -93,21 +157,22 @@ public class AccountEndpointsTests : IClassFixture<ServerFactory>
             AccountErrors.LoginRequired);
     }
 
-    // 게스트 계정 만들기는 주소마다 한 시간에 정한 수까지 받고, 넘으면 TooManyRequests 와 기다릴 시간(Retry-After)을 준다. 로그인은 막지 않는다.
+    // 계정 만들기는 아이디/비밀번호와 게스트를 합쳐 주소마다 한 시간에 정한 수까지 받고, 넘으면 TooManyRequests 와 기다릴 시간(Retry-After)을 준다.
+    // 게스트 로그인은 막지 않는다.
     [Fact]
-    public async Task GuestSignUp_IsLimitedPerAddress()
+    public async Task SignUps_OfBothKinds_AreLimitedTogetherPerAddress()
     {
-        HttpClient http = _server.With(server: options => options.GuestSignUpsPerAddressPerHour = 2, remoteAddress: Address).CreateClient();
-        var request = new GuestSignUpRequest { Nickname = "홍길동" };
-        GuestSignUpResponse first = await ReadAsync<GuestSignUpResponse>(await PostAsync(http, ProtocolInfo.GuestSignUpPath, request), HttpStatusCode.OK);
-        await ReadAsync<GuestSignUpResponse>(await PostAsync(http, ProtocolInfo.GuestSignUpPath, request), HttpStatusCode.OK);
+        HttpClient http = _server.With(server: options => options.SignUpsPerAddressPerHour = 2, remoteAddress: Address).CreateClient();
+        GuestSignUpResponse guest = await ReadAsync<GuestSignUpResponse>(await PostAsync(http, ProtocolInfo.GuestSignUpPath, new GuestSignUpRequest { Nickname = "홍길동" }), HttpStatusCode.OK);
+        await ReadAsync<LoginResponse>(await PostAsync(http, ProtocolInfo.PasswordSignUpPath, new PasswordSignUpRequest { LoginId = "signup01", Password = "password1" }), HttpStatusCode.OK);
 
-        using HttpResponseMessage refused = await PostAsync(http, ProtocolInfo.GuestSignUpPath, request);
+        using HttpResponseMessage refused = await PostAsync(http, ProtocolInfo.PasswordSignUpPath, new PasswordSignUpRequest { LoginId = "signup02", Password = "password1" });
 
         await AssertFailureAsync(refused, AccountErrors.TooManyRequests);
         Assert.True(int.Parse(Assert.Single(refused.Headers.GetValues("Retry-After"))) > 0);
         Assert.True(refused.Headers.CacheControl?.NoStore);
-        await ReadAsync<LoginResponse>(await PostAsync(http, ProtocolInfo.GuestLoginPath, new GuestLoginRequest { GuestKey = first.GuestKey }), HttpStatusCode.OK);
+        await AssertFailureAsync(await PostAsync(http, ProtocolInfo.GuestSignUpPath, new GuestSignUpRequest { Nickname = "홍길동" }), AccountErrors.TooManyRequests);
+        await ReadAsync<LoginResponse>(await PostAsync(http, ProtocolInfo.GuestLoginPath, new GuestLoginRequest { GuestKey = guest.GuestKey }), HttpStatusCode.OK);
     }
 
     // 웹 빌드가 다른 주소에서 부를 수 있게 계정 경로에 CORS 를 연다(미리 묻는 요청에 Authorization, Content-Type 헤더 허용).
@@ -117,6 +182,8 @@ public class AccountEndpointsTests : IClassFixture<ServerFactory>
         HttpClient http = _server.CreateClient();
         foreach ((string path, string method, string headers) in new[]
         {
+            (ProtocolInfo.PasswordSignUpPath, "POST", "content-type"),
+            (ProtocolInfo.PasswordLoginPath, "POST", "content-type"),
             (ProtocolInfo.GuestSignUpPath, "POST", "content-type"),
             (ProtocolInfo.NicknamePath, "PUT", "authorization,content-type"),
         })
@@ -140,12 +207,26 @@ public class AccountEndpointsTests : IClassFixture<ServerFactory>
 
     // 속도 제한 값이 1 보다 작으면 서버가 시작하지 않는다.
     [Fact]
-    public void ZeroSignUpLimit_StopsTheServer()
+    public void ZeroRateLimits_StopTheServer()
     {
-        WebApplicationFactory<Program> server = _server.With(server: options => options.GuestSignUpsPerAddressPerHour = 0);
+        WebApplicationFactory<Program> noSignUps = _server.With(server: options => options.SignUpsPerAddressPerHour = 0);
+        WebApplicationFactory<Program> noLogins = _server.With(server: options => options.PasswordLoginsPerAddressPerMinute = 0);
 
-        Exception error = Assert.ThrowsAny<Exception>(() => server.CreateClient());
-        Assert.Contains("GuestSignUpsPerAddressPerHour", error.ToString());
+        Assert.Contains(nameof(ServerOptions.SignUpsPerAddressPerHour), Assert.ThrowsAny<Exception>(() => noSignUps.CreateClient()).ToString());
+        Assert.Contains(nameof(ServerOptions.PasswordLoginsPerAddressPerMinute), Assert.ThrowsAny<Exception>(() => noLogins.CreateClient()).ToString());
+    }
+
+    // 비밀번호 페퍼가 없거나 짧으면 서버가 시작하지 않는다(어디에 넣는지 알려 준다).
+    [Theory]
+    [InlineData("")]
+    [InlineData("c2hvcnQ=")]
+    [InlineData("not base64!")]
+    public void MissingOrBadPepper_StopsTheServer(string pepper)
+    {
+        WebApplicationFactory<Program> server = _server.WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, configuration) =>
+            configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["PasswordPeppers:1"] = pepper })));
+
+        Assert.Contains("PasswordPeppers", Assert.ThrowsAny<Exception>(() => server.CreateClient()).ToString());
     }
 
     private static (string, string) Of(AccountProfile profile) => (profile.PlayerId, profile.Nickname);

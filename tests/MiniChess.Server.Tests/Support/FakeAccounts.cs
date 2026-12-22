@@ -1,12 +1,13 @@
 using System.Collections.Concurrent;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Accounts;
 using MiniChess.Server.Users;
 
 namespace MiniChess.Server.Tests.Support;
 
 /// <summary>
 /// 메모리 계정 목록(IAccounts). 서버 테스트가 MySQL 없이 돈다. 테스트 서버(ServerFactory)는 모두 Shared 하나를 쓴다(테스트끼리는 각자 만든 계정만 본다).
-/// 실제 규칙(해시 저장, 만료, DB)은 MiniChess.Server.Users.Tests 가 본다. 여기서는 토큰이 맞는지, 계정의 닉네임과 PlayerId 만 흉내 낸다.
+/// 실제 규칙(해시 저장, 만료, DB)은 MiniChess.Server.Users.Tests 가 본다. 여기서는 토큰이 맞는지, 아이디와 비밀번호가 맞는지, 계정의 닉네임과 PlayerId 만 흉내 낸다.
 /// </summary>
 internal sealed class FakeAccounts : IAccounts
 {
@@ -17,6 +18,7 @@ internal sealed class FakeAccounts : IAccounts
     private readonly ConcurrentDictionary<long, AccountInfo> _accounts = new();
     private readonly ConcurrentDictionary<string, long> _tokens = new();
     private readonly ConcurrentDictionary<string, long> _guestKeys = new();
+    private readonly ConcurrentDictionary<string, (string Password, long Id)> _logins = new();
     private long _lastId;
 
     /// <summary>새 계정을 만들고 그 계정의 새 접속 토큰을 준다(로비 참가에 쓴다).</summary>
@@ -27,6 +29,30 @@ internal sealed class FakeAccounts : IAccounts
 
     /// <summary>토큰을 만료시킨다(다음 조회부터 null).</summary>
     public void Expire(string accessToken) => _tokens.TryRemove(accessToken, out _);
+
+    public Task<AccessGrant?> CreateWithPasswordAsync(string loginId, string password, CancellationToken cancellation = default)
+    {
+        if (!LoginIds.IsValid(loginId) || LoginIds.Normalize(loginId) != loginId || !Passwords.IsValid(password))
+            throw new ArgumentException("아이디나 비밀번호가 규칙에 맞지 않는다", nameof(loginId));
+
+        lock (_logins)
+        {
+            if (_logins.ContainsKey(loginId))
+                return Task.FromResult<AccessGrant?>(null);
+
+            AccountInfo account = Create(loginId);
+            _logins[loginId] = (password, account.Id);
+            return Task.FromResult<AccessGrant?>(new AccessGrant(account, Issue(account), Lifetime));
+        }
+    }
+
+    public Task<AccessGrant?> LogInWithPasswordAsync(string? loginId, string? password, CancellationToken cancellation = default)
+    {
+        AccessGrant? grant = loginId != null && _logins.TryGetValue(loginId, out (string Password, long Id) login) && login.Password == password
+            ? new AccessGrant(_accounts[login.Id], Issue(_accounts[login.Id]), Lifetime)
+            : null;
+        return Task.FromResult(grant);
+    }
 
     public Task<GuestSignUp> CreateGuestAsync(string nickname, CancellationToken cancellation = default)
     {

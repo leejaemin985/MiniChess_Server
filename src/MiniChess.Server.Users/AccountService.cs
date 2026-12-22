@@ -1,18 +1,21 @@
 using System.Security.Cryptography;
 using Microsoft.EntityFrameworkCore;
 using MiniChess.Protocol;
+using MiniChess.Protocol.Accounts;
 using MySqlConnector;
 
 namespace MiniChess.Server.Users;
 
 /// <summary>
-/// 계정과 로그인(IAccounts 의 DB 구현). 게스트 계정은 이렇게 쓴다:
-///   - 처음: CreateGuestAsync 로 계정을 만들면 게스트 키와 접속 토큰을 받는다. 클라이언트가 키를 간직한다(잃으면 계정에 다시 들어갈 수 없다).
-///   - 로그인: LogInGuestAsync 에 게스트 키를 내면 새 접속 토큰을 준다(UsersOptions.AccessTokenLifetime 동안 쓴다).
-///   - 그 뒤: 서버는 접속 토큰으로 계정을 찾는다(FindByAccessTokenAsync).
-/// 게스트 키와 접속 토큰은 해시로만 저장하고(Secrets), 값은 로그에 남기지 않는다.
-/// 닉네임은 Nicknames 규칙을 따른다. 부르는 쪽이 먼저 검사하고(규칙에 맞지 않으면 ArgumentException), 다른 계정과 겹쳐도 된다.
-/// 로그인 수단(AuthIdentity)은 계정과 따로 두므로, 다른 수단(아이디/비밀번호, 소셜)은 같은 계정에 수단을 더하는 메서드로 붙인다.
+/// 계정과 로그인(IAccounts 의 DB 구현). 로그인 수단(AuthIdentity)마다 계정을 만들고 로그인하는 메서드가 있고, 로그인하면 접속 토큰을 준다
+/// (UsersOptions.AccessTokenLifetime 동안 쓴다). 그 뒤 서버는 접속 토큰으로 계정을 찾는다(FindByAccessTokenAsync).
+///   - 아이디/비밀번호: CreateWithPasswordAsync 로 계정을 만들면 바로 로그인된다(첫 닉네임은 아이디). 그 뒤에는 LogInWithPasswordAsync.
+///     비밀번호는 PasswordHasher 의 해시로만 저장한다(PasswordCredential). 방식이 바뀌었으면 로그인에 성공할 때 다시 해시한다.
+///   - 게스트: CreateGuestAsync 로 계정을 만들면 게스트 키와 접속 토큰을 받는다. 클라이언트가 키를 간직한다(잃으면 계정에 다시 들어갈 수 없다).
+///     그 뒤에는 LogInGuestAsync 에 게스트 키를 내면 새 접속 토큰을 준다.
+/// 게스트 키와 접속 토큰은 해시로만 저장하고(Secrets), 비밀번호, 게스트 키, 접속 토큰은 로그에 남기지 않는다.
+/// 닉네임, 아이디, 비밀번호는 Protocol 의 규칙을 따른다. 부르는 쪽이 먼저 검사하고(규칙에 맞지 않으면 ArgumentException). 닉네임은 다른 계정과 겹쳐도 된다.
+/// 로그인 수단은 계정과 따로 두므로, 다른 수단(소셜)은 같은 계정에 수단을 더하는 메서드로 붙인다.
 /// 호출마다 DB 컨텍스트를 새로 만들므로 여러 스레드에서 동시에 불러도 된다.
 /// </summary>
 public sealed class AccountService : IAccounts
@@ -20,21 +23,107 @@ public sealed class AccountService : IAccounts
     /// <summary>게스트 로그인 수단의 AuthIdentity.Provider.</summary>
     internal const string GuestProvider = "guest";
 
+    /// <summary>아이디/비밀번호 로그인 수단의 AuthIdentity.Provider. Subject 는 아이디다.</summary>
+    internal const string PasswordProvider = "password";
+
     /// <summary>무작위 PlayerId 가 이미 있는 값과 겹쳤을 때 다시 해 보는 횟수.</summary>
     private const int MaxIdAttempts = 3;
 
     private readonly IDbContextFactory<UsersDbContext> _db;
     private readonly UsersOptions _options;
     private readonly TimeProvider _time;
+    private readonly PasswordHasher _passwords;
 
-    public AccountService(IDbContextFactory<UsersDbContext> db, UsersOptions options, TimeProvider time)
+    public AccountService(IDbContextFactory<UsersDbContext> db, UsersOptions options, TimeProvider time, PasswordHasher passwords)
     {
         _db = db;
         _options = options;
         _time = time;
+        _passwords = passwords;
     }
 
     private DateTime Now => _time.GetUtcNow().UtcDateTime;
+
+    /// <summary>
+    /// 아이디/비밀번호 계정을 만들고 로그인까지 한다(계정, 아이디, 비밀번호 해시, 첫 접속 토큰을 한 번에 저장한다). 첫 닉네임은 아이디다.
+    /// 다른 계정이 쓰는 아이디면 null. 동시에 같은 아이디로 만들면 하나만 된다(아이디는 auth_identities 의 유일 색인이 막는다).
+    /// </summary>
+    public async Task<AccessGrant?> CreateWithPasswordAsync(string loginId, string password, CancellationToken cancellation = default)
+    {
+        if (!LoginIds.IsValid(loginId) || LoginIds.Normalize(loginId) != loginId)
+            throw new ArgumentException($"아이디가 규칙(LoginIds)에 맞지 않는다: {loginId?.Length ?? 0}자", nameof(loginId));
+        if (!Passwords.IsValid(password))
+            throw new ArgumentException("비밀번호가 규칙(Passwords)에 맞지 않는다", nameof(password));
+
+        if (await IsLoginIdTakenAsync(loginId, cancellation))
+            return null;
+
+        // 해시는 일부러 느리므로(PasswordHasher) 다시 해 볼 때마다 새로 만들지 않는다. 다시 해 보는 것은 PlayerId 가 겹쳤을 때뿐이다.
+        PasswordCredential hash = _passwords.Hash(password, Now);
+        for (int attempt = 1; ; attempt++)
+        {
+            DateTime now = Now;
+            string accessToken = Secrets.New();
+            var account = new Account { PlayerId = NewPlayerId(), Nickname = loginId, CreatedAt = now, LastLoginAt = now };
+            var credential = new PasswordCredential();
+            credential.CopyHashFrom(hash);
+            account.Identities.Add(new AuthIdentity { Provider = PasswordProvider, Subject = loginId, CreatedAt = now, Password = credential });
+
+            await using UsersDbContext db = await _db.CreateDbContextAsync(cancellation);
+            db.Accounts.Add(account);
+            db.AccessTokens.Add(NewToken(accessToken, account, now));
+            try
+            {
+                await db.SaveChangesAsync(cancellation);
+                return new AccessGrant(Info(account), accessToken, _options.AccessTokenLifetime);
+            }
+            catch (DbUpdateException e) when (attempt < MaxIdAttempts && IsDuplicateKey(e))
+            {
+                // 그사이 다른 요청이 같은 아이디로 만들었거나, 무작위 PlayerId 가 다른 계정과 겹쳤다. 아이디면 끝내고 아니면 새 PlayerId 로 다시 한다.
+                if (await IsLoginIdTakenAsync(loginId, cancellation))
+                    return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 아이디/비밀번호로 로그인해 새 접속 토큰을 준다. 없는 아이디거나 비밀번호가 틀리면 null이고, 둘의 걸리는 시간이 같다(PasswordHasher.VerifyNothing).
+    /// 저장한 해시의 방식이 지금과 다르면 이때 지금 방식으로 다시 저장한다. 이 계정의 만료된 토큰은 이때 지운다.
+    /// </summary>
+    public async Task<AccessGrant?> LogInWithPasswordAsync(string? loginId, string? password, CancellationToken cancellation = default)
+    {
+        if (password == null)
+            return null;
+
+        await using UsersDbContext db = await _db.CreateDbContextAsync(cancellation);
+        AuthIdentity? identity = LoginIds.IsValid(loginId)
+            ? await db.AuthIdentities
+                .Include(i => i.Account)
+                .Include(i => i.Password)
+                .SingleOrDefaultAsync(i => i.Provider == PasswordProvider && i.Subject == loginId, cancellation)
+            : null;
+        if (identity?.Password == null)
+        {
+            _passwords.VerifyNothing(password);
+            return null;
+        }
+
+        if (!_passwords.Verify(password, identity.Password))
+            return null;
+
+        DateTime now = Now;
+        if (_passwords.NeedsRehash(identity.Password))
+            identity.Password.CopyHashFrom(_passwords.Hash(password, now));
+
+        Account account = identity.Account;
+        await db.AccessTokens.Where(t => t.AccountId == account.Id && t.ExpiresAt <= now).ExecuteDeleteAsync(cancellation);
+
+        string accessToken = Secrets.New();
+        db.AccessTokens.Add(NewToken(accessToken, account, now));
+        account.LastLoginAt = now;
+        await db.SaveChangesAsync(cancellation);
+        return new AccessGrant(Info(account), accessToken, _options.AccessTokenLifetime);
+    }
 
     /// <summary>게스트 계정을 만들고 로그인까지 한다(계정, 게스트 키, 첫 접속 토큰을 한 번에 저장한다). nickname 은 Nicknames.Normalize 한 값이어야 한다.</summary>
     public async Task<GuestSignUp> CreateGuestAsync(string nickname, CancellationToken cancellation = default)
@@ -121,6 +210,12 @@ public sealed class AccountService : IAccounts
     }
 
     private static AccountInfo Info(Account account) => new(account.Id, account.PlayerId, account.Nickname);
+
+    private async Task<bool> IsLoginIdTakenAsync(string loginId, CancellationToken cancellation)
+    {
+        await using UsersDbContext db = await _db.CreateDbContextAsync(cancellation);
+        return await db.AuthIdentities.AnyAsync(i => i.Provider == PasswordProvider && i.Subject == loginId, cancellation);
+    }
 
     /// <summary>account 에 줄 새 접속 토큰 한 줄(값은 해시로만 둔다). 지금부터 UsersOptions.AccessTokenLifetime 동안 쓴다.</summary>
     private AccessToken NewToken(string accessToken, Account account, DateTime now) =>

@@ -139,6 +139,52 @@ namespace MiniChess.Server.Users.Migrations
                     b.ToTable("auth_identities", (string)null);
                 });
 
+            modelBuilder.Entity("MiniChess.Server.Users.PasswordCredential", b =>
+                {
+                    b.Property<long>("IdentityId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("identity_id");
+
+                    b.Property<string>("Algorithm")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("varchar(32)")
+                        .HasColumnName("algorithm")
+                        .UseCollation("ascii_bin");
+
+                    MySqlPropertyBuilderExtensions.HasCharSet(b.Property<string>("Algorithm"), "ascii");
+
+                    b.Property<byte[]>("Hash")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("binary(32)")
+                        .HasColumnName("hash")
+                        .IsFixedLength();
+
+                    b.Property<int>("Iterations")
+                        .HasColumnType("int")
+                        .HasColumnName("iterations");
+
+                    b.Property<int>("PepperId")
+                        .HasColumnType("int")
+                        .HasColumnName("pepper_id");
+
+                    b.Property<byte[]>("Salt")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("binary(16)")
+                        .HasColumnName("salt")
+                        .IsFixedLength();
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("datetime(6)")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("IdentityId");
+
+                    b.ToTable("password_credentials", (string)null);
+                });
+
             modelBuilder.Entity("MiniChess.Server.Users.AccessToken", b =>
                 {
                     b.HasOne("MiniChess.Server.Users.Account", "Account")
@@ -161,9 +207,25 @@ namespace MiniChess.Server.Users.Migrations
                     b.Navigation("Account");
                 });
 
+            modelBuilder.Entity("MiniChess.Server.Users.PasswordCredential", b =>
+                {
+                    b.HasOne("MiniChess.Server.Users.AuthIdentity", "Identity")
+                        .WithOne("Password")
+                        .HasForeignKey("MiniChess.Server.Users.PasswordCredential", "IdentityId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Identity");
+                });
+
             modelBuilder.Entity("MiniChess.Server.Users.Account", b =>
                 {
                     b.Navigation("Identities");
+                });
+
+            modelBuilder.Entity("MiniChess.Server.Users.AuthIdentity", b =>
+                {
+                    b.Navigation("Password");
                 });
 #pragma warning restore 612, 618
         }

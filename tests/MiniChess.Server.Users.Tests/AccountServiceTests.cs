@@ -16,7 +16,117 @@ public class AccountServiceTests
     public AccountServiceTests(TestDatabase database)
     {
         _database = database;
-        _accounts = new AccountService(database.Factory, _options, _time);
+        _accounts = new AccountService(database.Factory, _options, _time, TestPasswords.Hasher());
+    }
+
+    // 아이디/비밀번호 계정을 만들면 로그인까지 된다(첫 닉네임은 아이디). 비밀번호는 저장하지 않고 해시, 솔트, 방식만 둔다.
+    [Fact]
+    public async Task CreateWithPassword_SavesTheAccount_AndLogsIn_KeepingOnlyTheHash()
+    {
+        AccessGrant? grant = await _accounts.CreateWithPasswordAsync("create01", "secret pass");
+
+        Assert.NotNull(grant);
+        Assert.Equal("create01", grant.Account.Nickname);
+        Assert.Equal(grant.Account, await _accounts.FindByAccessTokenAsync(grant.AccessToken));
+        Assert.DoesNotContain(grant.AccessToken, grant.ToString());
+
+        await using UsersDbContext db = _database.Factory.CreateDbContext();
+        AuthIdentity identity = await db.AuthIdentities.Include(i => i.Password).SingleAsync(i => i.AccountId == grant.Account.Id);
+        Assert.Equal((AccountService.PasswordProvider, "create01"), (identity.Provider, identity.Subject));
+        PasswordCredential saved = identity.Password!;
+        Assert.Equal((PasswordHasher.Algorithm, TestPasswords.Iterations, 1), (saved.Algorithm, saved.Iterations, saved.PepperId));
+        Assert.Equal((PasswordHasher.SaltBytes, PasswordHasher.HashBytes), (saved.Salt.Length, saved.Hash.Length));
+        Assert.Equal(_time.GetUtcNow().UtcDateTime, saved.UpdatedAt);
+    }
+
+    [Fact]
+    public async Task CreateWithPassword_TakenLoginId_ReturnsNull()
+    {
+        await _accounts.CreateWithPasswordAsync("taken02", "password1");
+
+        Assert.Null(await _accounts.CreateWithPasswordAsync("taken02", "password2"));
+    }
+
+    // 같은 아이디로 동시에 만들면 하나만 되고 나머지는 null 이다(유일 색인이 막은 것을 아이디가 쓰인 것으로 알아본다).
+    [Fact]
+    public async Task CreateWithPassword_SameLoginIdAtOnce_MakesOnlyOneAccount()
+    {
+        AccessGrant?[] grants = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => _accounts.CreateWithPasswordAsync("race01", "password1")));
+
+        Assert.Single(grants, grant => grant != null);
+        await using UsersDbContext db = _database.Factory.CreateDbContext();
+        Assert.Equal(1, await db.AuthIdentities.CountAsync(i => i.Provider == AccountService.PasswordProvider && i.Subject == "race01"));
+    }
+
+    [Theory]
+    [InlineData("abc", "password1")]
+    [InlineData("Upper01", "password1")]
+    [InlineData(" space01", "password1")]
+    [InlineData("rule01", "short")]
+    public async Task CreateWithPassword_BreakingTheRule_Throws(string loginId, string password)
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => _accounts.CreateWithPasswordAsync(loginId, password));
+    }
+
+    // 맞는 아이디와 비밀번호로 로그인하면 같은 계정의 새 토큰이 온다. 틀린 비밀번호, 없는 아이디, 빈 값은 null 이다.
+    [Fact]
+    public async Task LogInWithPassword_OnlyTheRightPasswordLogsIn()
+    {
+        AccessGrant created = (await _accounts.CreateWithPasswordAsync("login01", "right pass"))!;
+        _time.Advance(TimeSpan.FromHours(1));
+
+        AccessGrant? grant = await _accounts.LogInWithPasswordAsync("login01", "right pass");
+
+        Assert.NotNull(grant);
+        Assert.Equal(created.Account, grant.Account);
+        Assert.NotEqual(created.AccessToken, grant.AccessToken);
+        Assert.Equal(created.Account, await _accounts.FindByAccessTokenAsync(grant.AccessToken));
+        Assert.Null(await _accounts.LogInWithPasswordAsync("login01", "wrong pass"));
+        Assert.Null(await _accounts.LogInWithPasswordAsync("login01", "Right pass"));
+        Assert.Null(await _accounts.LogInWithPasswordAsync("nobody02", "right pass"));
+        Assert.Null(await _accounts.LogInWithPasswordAsync("LOGIN01", "right pass"));
+        Assert.Null(await _accounts.LogInWithPasswordAsync(null, "right pass"));
+        Assert.Null(await _accounts.LogInWithPasswordAsync("login01", null));
+
+        await using UsersDbContext db = _database.Factory.CreateDbContext();
+        Assert.Equal(_time.GetUtcNow().UtcDateTime, (await db.Accounts.SingleAsync(a => a.Id == created.Account.Id)).LastLoginAt);
+    }
+
+    // 페퍼가 다른 서버는 같은 비밀번호여도 로그인시키지 않는다(DB 만으로는 비밀번호를 확인할 수 없다).
+    [Fact]
+    public async Task LogInWithPassword_NeedsTheSamePepper()
+    {
+        await _accounts.CreateWithPasswordAsync("pepper01", "password1");
+        var otherPepper = new AccountService(_database.Factory, _options, _time, TestPasswords.Hasher(new Dictionary<int, byte[]> { [1] = TestPasswords.Key(9) }));
+
+        Assert.Null(await otherPepper.LogInWithPasswordAsync("pepper01", "password1"));
+    }
+
+    // 페퍼를 새 번호로 바꾸거나 반복 횟수를 바꾸면, 옛 방식으로 저장한 비밀번호도 로그인되고 그때 지금 방식으로 다시 저장한다.
+    [Fact]
+    public async Task LogInWithPassword_RehashesWithTheCurrentPepperAndIterations()
+    {
+        AccessGrant created = (await _accounts.CreateWithPasswordAsync("rotate01", "password1"))!;
+        byte[] oldHash = await StoredHashAsync(created.Account.Id);
+        var rotated = new AccountService(_database.Factory, _options, _time,
+            TestPasswords.Hasher(new Dictionary<int, byte[]> { [1] = TestPasswords.Key(1), [2] = TestPasswords.Key(2) }, TestPasswords.Iterations + 1));
+        _time.Advance(TimeSpan.FromMinutes(5));
+
+        Assert.NotNull(await rotated.LogInWithPasswordAsync("rotate01", "password1"));
+
+        await using UsersDbContext db = _database.Factory.CreateDbContext();
+        PasswordCredential saved = await db.PasswordCredentials.SingleAsync(p => p.Identity.AccountId == created.Account.Id);
+        Assert.Equal((2, TestPasswords.Iterations + 1, _time.GetUtcNow().UtcDateTime), (saved.PepperId, saved.Iterations, saved.UpdatedAt));
+        Assert.NotEqual(oldHash, saved.Hash);
+        Assert.NotNull(await rotated.LogInWithPasswordAsync("rotate01", "password1"));
+        // 새 페퍼를 설정에서 다시 빼면 그 페퍼로 저장한 계정은 로그인하지 못한다(설정 실수라 예외로 드러낸다).
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _accounts.LogInWithPasswordAsync("rotate01", "password1"));
+    }
+
+    private async Task<byte[]> StoredHashAsync(long accountId)
+    {
+        await using UsersDbContext db = _database.Factory.CreateDbContext();
+        return (await db.PasswordCredentials.SingleAsync(p => p.Identity.AccountId == accountId)).Hash;
     }
 
     // 계정을 만들면 로그인까지 된다: 받은 접속 토큰으로 바로 계정을 찾는다. 게스트 키와 토큰은 해시로만 저장한다.
