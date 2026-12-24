@@ -54,6 +54,8 @@ namespace MiniChess.Server.Users.Migrations
 
                     b.HasIndex("AccountId");
 
+                    b.HasIndex("ExpiresAt");
+
                     b.ToTable("access_tokens", (string)null);
                 });
 

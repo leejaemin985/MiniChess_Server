@@ -8,8 +8,10 @@ using MySqlConnector;
 namespace MiniChess.Server.Users;
 
 /// <summary>
-/// 계정과 로그인(IAccounts 의 DB 구현). 로그인 수단(AuthIdentity)마다 계정을 만들고 로그인하는 메서드가 있고, 로그인하면 접속 토큰을 준다
-/// (UsersOptions.AccessTokenLifetime 동안 쓴다). 그 뒤 서버는 접속 토큰으로 계정을 찾는다(CheckAccessTokenAsync).
+/// 계정과 로그인(IAccounts 의 DB 구현). 로그인 수단(AuthIdentity)마다 계정을 만들고 로그인하는 메서드가 있고, 로그인하면 접속 토큰을 준다.
+/// 그 뒤 서버는 접속 토큰으로 계정을 찾는다(CheckAccessTokenAsync).
+///   - 접속 토큰은 UsersOptions.AccessTokenIdleTimeout 동안 쓰지 않으면 만료된다. 쓰는 동안은 확인할 때 만료를 미루고,
+///     로그인한 때부터 UsersOptions.AccessTokenMaxLifetime 이 지나면 미루지 않는다. 만료된 줄은 서버가 주기적으로 지운다(DeleteExpiredAccessTokensAsync).
 ///   - 한 계정은 한 곳에서만 로그인한다: 로그인하면 그 계정의 앞 토큰에 무효 표시(RevokedAt)를 한다(IssueTokenAsync).
 ///     같은 계정의 로그인이 동시에 와도 계정 줄을 잠가 차례로 처리하므로 쓸 수 있는 토큰은 언제나 마지막 하나다.
 ///   - 아이디/비밀번호: CreateWithPasswordAsync 로 계정을 만들면 바로 로그인된다(첫 닉네임은 아이디). 그 뒤에는 LogInWithPasswordAsync.
@@ -37,8 +39,14 @@ public sealed class AccountService : IAccounts
     private readonly TimeProvider _time;
     private readonly PasswordHasher _passwords;
 
+    /// <exception cref="ArgumentException">접속 토큰 시간 설정이 맞지 않는다(0 이하, 최대 수명이 유휴 만료보다 짧음).</exception>
     public AccountService(IDbContextFactory<UsersDbContext> db, UsersOptions options, TimeProvider time, PasswordHasher passwords)
     {
+        if (options.AccessTokenIdleTimeout <= TimeSpan.Zero)
+            throw new ArgumentException("UsersOptions.AccessTokenIdleTimeout 은 0 보다 길어야 한다", nameof(options));
+        if (options.AccessTokenMaxLifetime < options.AccessTokenIdleTimeout)
+            throw new ArgumentException("UsersOptions.AccessTokenMaxLifetime 은 AccessTokenIdleTimeout 보다 짧으면 안 된다", nameof(options));
+
         _db = db;
         _options = options;
         _time = time;
@@ -78,7 +86,7 @@ public sealed class AccountService : IAccounts
             try
             {
                 await db.SaveChangesAsync(cancellation);
-                return new AccessGrant(Info(account), accessToken, _options.AccessTokenLifetime);
+                return new AccessGrant(Info(account), accessToken, _options.AccessTokenMaxLifetime);
             }
             catch (DbUpdateException e) when (attempt < MaxIdAttempts && IsDuplicateKey(e))
             {
@@ -138,7 +146,7 @@ public sealed class AccountService : IAccounts
             try
             {
                 await db.SaveChangesAsync(cancellation);
-                return new GuestSignUp(new AccessGrant(Info(account), accessToken, _options.AccessTokenLifetime), guestKey);
+                return new GuestSignUp(new AccessGrant(Info(account), accessToken, _options.AccessTokenMaxLifetime), guestKey);
             }
             catch (DbUpdateException e) when (attempt < MaxIdAttempts && IsDuplicateKey(e))
             {
@@ -165,7 +173,11 @@ public sealed class AccountService : IAccounts
         return await IssueTokenAsync(db, account, cancellation);
     }
 
-    /// <summary>접속 토큰을 확인한다. 만료된 토큰은 무효 표시가 있어도 Invalid 다(다시 로그인하면 되므로).</summary>
+    /// <summary>
+    /// 접속 토큰을 확인한다. 만료된 토큰은 무효 표시가 있어도 Invalid 다(다시 로그인하면 되므로).
+    /// 쓸 수 있는 토큰이면 만료를 지금부터 AccessTokenIdleTimeout 뒤로 미룬다(로그인한 때부터 AccessTokenMaxLifetime 은 넘기지 않는다).
+    /// DB 에 쓰는 일을 줄이려고 남은 시간이 AccessTokenIdleTimeout 의 절반 아래로 줄었을 때만 미룬다.
+    /// </summary>
     public async Task<AccessTokenCheck> CheckAccessTokenAsync(string? accessToken, CancellationToken cancellation = default)
     {
         if (!Secrets.IsWellFormed(accessToken))
@@ -176,11 +188,34 @@ public sealed class AccountService : IAccounts
         await using UsersDbContext db = await _db.CreateDbContextAsync(cancellation);
         var token = await db.AccessTokens
             .Where(t => t.TokenHash == hash && t.ExpiresAt > now)
-            .Select(t => new { t.RevokedAt, Account = new AccountInfo(t.Account.Id, t.Account.PlayerId, t.Account.Nickname) })
+            .Select(t => new { t.CreatedAt, t.ExpiresAt, t.RevokedAt, Account = new AccountInfo(t.Account.Id, t.Account.PlayerId, t.Account.Nickname) })
             .SingleOrDefaultAsync(cancellation);
         if (token == null)
             return AccessTokenCheck.Invalid;
-        return token.RevokedAt == null ? AccessTokenCheck.Valid(token.Account) : AccessTokenCheck.LoggedInElsewhere;
+        if (token.RevokedAt != null)
+            return AccessTokenCheck.LoggedInElsewhere;
+
+        DateTime extended = Min(now + _options.AccessTokenIdleTimeout, token.CreatedAt + _options.AccessTokenMaxLifetime);
+        if (token.ExpiresAt - now < _options.AccessTokenIdleTimeout / 2 && extended > token.ExpiresAt)
+        {
+            // 그사이 다른 곳의 로그인으로 무효가 된 토큰은 미루지 않고, 동시에 온 확인이 만료를 앞당기지 않게 더 뒤로만 옮긴다.
+            await db.AccessTokens
+                .Where(t => t.TokenHash == hash && t.RevokedAt == null && t.ExpiresAt < extended)
+                .ExecuteUpdateAsync(set => set.SetProperty(t => t.ExpiresAt, extended), cancellation);
+        }
+
+        return AccessTokenCheck.Valid(token.Account);
+    }
+
+    /// <summary>
+    /// 만료된 접속 토큰을 모두 지우고 지운 줄 수를 준다(무효 표시가 있는 줄 포함). 만료 전의 무효 토큰은 "다른 곳에서 로그인"을 알리려고 남긴다.
+    /// 서버가 주기적으로 부른다(UsersOptions.AccessTokenCleanupInterval). 만료 시각의 색인으로 찾는다.
+    /// </summary>
+    public async Task<int> DeleteExpiredAccessTokensAsync(CancellationToken cancellation = default)
+    {
+        DateTime now = Now;
+        await using UsersDbContext db = await _db.CreateDbContextAsync(cancellation);
+        return await db.AccessTokens.Where(t => t.ExpiresAt <= now).ExecuteDeleteAsync(cancellation);
     }
 
     /// <summary>닉네임을 바꾼다. nickname 은 Nicknames.Normalize 한 값이어야 한다. 계정이 없으면 null.</summary>
@@ -208,7 +243,7 @@ public sealed class AccountService : IAccounts
     /// <summary>
     /// 로그인한 account 에 새 접속 토큰을 주고 그 계정의 앞 토큰을 모두 무효로 한다(한 계정은 한 곳에서만).
     /// 같은 계정의 로그인이 동시에 오면 계정 줄을 잠가(FOR UPDATE) 차례로 처리하므로, 뒤에 끝난 로그인의 토큰만 남는다.
-    /// 이 계정의 만료된 토큰은 이때 지운다(토큰 표가 끝없이 늘지 않게). db 에 기다리던 변경(다시 한 비밀번호 해시)도 같이 저장한다.
+    /// 만료된 토큰은 건드리지 않는다(DeleteExpiredAccessTokensAsync 가 지운다). db 에 기다리던 변경(다시 한 비밀번호 해시)도 같이 저장한다.
     /// </summary>
     private async Task<AccessGrant> IssueTokenAsync(UsersDbContext db, Account account, CancellationToken cancellation)
     {
@@ -216,8 +251,7 @@ public sealed class AccountService : IAccounts
         await db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM accounts WHERE id = {account.Id} FOR UPDATE", cancellation);
 
         DateTime now = Now;
-        await db.AccessTokens.Where(t => t.AccountId == account.Id && t.ExpiresAt <= now).ExecuteDeleteAsync(cancellation);
-        await db.AccessTokens.Where(t => t.AccountId == account.Id && t.RevokedAt == null)
+        await db.AccessTokens.Where(t => t.AccountId == account.Id && t.RevokedAt == null && t.ExpiresAt > now)
             .ExecuteUpdateAsync(set => set.SetProperty(t => t.RevokedAt, (DateTime?)now), cancellation);
 
         string accessToken = Secrets.New();
@@ -225,12 +259,14 @@ public sealed class AccountService : IAccounts
         account.LastLoginAt = now;
         await db.SaveChangesAsync(cancellation);
         await transaction.CommitAsync(cancellation);
-        return new AccessGrant(Info(account), accessToken, _options.AccessTokenLifetime);
+        return new AccessGrant(Info(account), accessToken, _options.AccessTokenMaxLifetime);
     }
 
-    /// <summary>account 에 줄 새 접속 토큰 한 줄(값은 해시로만 둔다). 지금부터 UsersOptions.AccessTokenLifetime 동안 쓴다.</summary>
+    /// <summary>account 에 줄 새 접속 토큰 한 줄(값은 해시로만 둔다). 쓰지 않으면 지금부터 UsersOptions.AccessTokenIdleTimeout 뒤에 만료된다.</summary>
     private AccessToken NewToken(string accessToken, Account account, DateTime now) =>
-        new() { TokenHash = Secrets.Hash(accessToken), Account = account, CreatedAt = now, ExpiresAt = now + _options.AccessTokenLifetime };
+        new() { TokenHash = Secrets.Hash(accessToken), Account = account, CreatedAt = now, ExpiresAt = now + _options.AccessTokenIdleTimeout };
+
+    private static DateTime Min(DateTime a, DateTime b) => a < b ? a : b;
 
     private static void RequireValidNickname(string nickname)
     {

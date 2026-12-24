@@ -9,7 +9,10 @@ public sealed record AccountInfo(long Id, string PlayerId, string Nickname)
     public override string ToString() => $"{Nickname}#{PlayerId}";
 }
 
-/// <summary>로그인으로 받은 접속 토큰과 쓸 수 있는 남은 시간. ToString 은 토큰을 숨긴다.</summary>
+/// <summary>
+/// 로그인으로 받은 접속 토큰과 가장 길게 쓸 수 있는 남은 시간(UsersOptions.AccessTokenMaxLifetime). 그 전이라도 쓰지 않으면 만료된다.
+/// ToString 은 토큰을 숨긴다.
+/// </summary>
 public sealed record AccessGrant(AccountInfo Account, string AccessToken, TimeSpan ExpiresIn)
 {
     public override string ToString() => $"{Account} (access token for {ExpiresIn})";

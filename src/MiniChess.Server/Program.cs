@@ -44,6 +44,8 @@ builder.Services.AddHostedService<UsersMigration>();
 // 비밀번호 해시의 페퍼(서버 비밀 키)도 비밀이라 DB 와 appsettings 에 두지 않고 PasswordPeppers:<번호> 에 둔다(README "사용자 DB"). 없으면 시작하지 않는다.
 builder.Services.AddSingleton(services => PasswordHasherFrom(services.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<IAccounts, AccountService>();
+// 만료된 접속 토큰은 서버가 시작할 때와 그 뒤 Users:AccessTokenCleanupInterval 마다 지운다(AccessTokenCleanup).
+builder.Services.AddHostedService<AccessTokenCleanup>();
 AccountEndpoints.AddServices(builder.Services);
 
 // 리버스 프록시 뒤에서는 프록시가 보낸 X-Forwarded-For 의 주소를 클라이언트 주소로 쓴다(주소별 연결 제한, /status).

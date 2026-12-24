@@ -21,6 +21,7 @@ internal sealed class FakeAccounts : IAccounts
     private readonly ConcurrentDictionary<string, long> _guestKeys = new();
     private readonly ConcurrentDictionary<string, (string Password, long Id)> _logins = new();
     private long _lastId;
+    private int _cleanups;
 
     /// <summary>새 계정을 만들고 그 계정의 새 접속 토큰을 준다(로비 참가에 쓴다).</summary>
     public string NewToken(string nickname = "홍길동") => Issue(Create(nickname));
@@ -80,6 +81,19 @@ internal sealed class FakeAccounts : IAccounts
             : token.Revoked ? AccessTokenCheck.LoggedInElsewhere
             : AccessTokenCheck.Valid(_accounts[token.Id]);
         return Task.FromResult(check);
+    }
+
+    /// <summary>DeleteExpiredAccessTokensAsync 를 부른 횟수(실패한 것 포함).</summary>
+    public int Cleanups => Volatile.Read(ref _cleanups);
+
+    /// <summary>있으면 DeleteExpiredAccessTokensAsync 가 이 예외를 던진다(DB 끊김 흉내).</summary>
+    public Exception? CleanupError { get; set; }
+
+    /// <summary>만료는 흉내 내지 않으므로 지우는 것이 없다(만료된 토큰은 Expire 로 바로 없앤다). 부른 횟수만 센다.</summary>
+    public Task<int> DeleteExpiredAccessTokensAsync(CancellationToken cancellation = default)
+    {
+        Interlocked.Increment(ref _cleanups);
+        return CleanupError != null ? Task.FromException<int>(CleanupError) : Task.FromResult(0);
     }
 
     public Task<AccountInfo?> ChangeNicknameAsync(long accountId, string nickname, CancellationToken cancellation = default)

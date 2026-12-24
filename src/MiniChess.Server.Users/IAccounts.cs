@@ -23,8 +23,14 @@ public interface IAccounts
     /// <summary>게스트 키로 로그인해 새 접속 토큰을 준다. 키에 맞는 계정이 없으면 null.</summary>
     Task<AccessGrant?> LogInGuestAsync(string? guestKey, CancellationToken cancellation = default);
 
-    /// <summary>접속 토큰을 확인한다: 쓸 수 있으면 그 계정, 아니면 없거나 맞지 않거나 만료됐는지(Invalid), 다른 곳의 로그인으로 무효가 됐는지(LoggedInElsewhere).</summary>
+    /// <summary>
+    /// 접속 토큰을 확인한다: 쓸 수 있으면 그 계정, 아니면 없거나 맞지 않거나 만료됐는지(Invalid), 다른 곳의 로그인으로 무효가 됐는지(LoggedInElsewhere).
+    /// 쓸 수 있는 토큰은 이때 만료가 미뤄진다(토큰을 쓰는 동안은 유휴 만료가 오지 않는다. 최대 수명은 넘기지 않는다).
+    /// </summary>
     Task<AccessTokenCheck> CheckAccessTokenAsync(string? accessToken, CancellationToken cancellation = default);
+
+    /// <summary>만료된 접속 토큰을 모두 지우고 지운 수를 준다. 서버가 주기적으로 부른다(UsersOptions.AccessTokenCleanupInterval).</summary>
+    Task<int> DeleteExpiredAccessTokensAsync(CancellationToken cancellation = default);
 
     /// <summary>닉네임을 바꾼다. nickname 은 CreateGuestAsync 와 같은 조건이다. 계정이 없으면 null.</summary>
     Task<AccountInfo?> ChangeNicknameAsync(long accountId, string nickname, CancellationToken cancellation = default);

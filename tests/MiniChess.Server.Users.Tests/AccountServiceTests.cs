@@ -143,7 +143,7 @@ public class AccountServiceTests
         Assert.All(signUp.Account.PlayerId, c => Assert.Contains(c, RoomIds.Alphabet));
         Assert.True(Secrets.IsWellFormed(signUp.GuestKey));
         Assert.True(Secrets.IsWellFormed(signUp.Login.AccessToken));
-        Assert.Equal(_options.AccessTokenLifetime, signUp.Login.ExpiresIn);
+        Assert.Equal(_options.AccessTokenMaxLifetime, signUp.Login.ExpiresIn);
         Assert.Equal(signUp.Account, await AccountOfAsync(signUp.Login.AccessToken));
         Assert.DoesNotContain(signUp.GuestKey, signUp.ToString());
         Assert.DoesNotContain(signUp.Login.AccessToken, signUp.ToString());
@@ -193,7 +193,7 @@ public class AccountServiceTests
 
         Assert.NotNull(grant);
         Assert.Equal(signUp.Account, grant.Account);
-        Assert.Equal(_options.AccessTokenLifetime, grant.ExpiresIn);
+        Assert.Equal(_options.AccessTokenMaxLifetime, grant.ExpiresIn);
         Assert.NotEqual(signUp.Login.AccessToken, grant.AccessToken);
         Assert.Equal(signUp.Account, await AccountOfAsync(grant.AccessToken));
 
@@ -238,15 +238,19 @@ public class AccountServiceTests
         Assert.Equal(AccessTokenCheck.Valid(other.Account), await _accounts.CheckAccessTokenAsync(other.Login.AccessToken));
     }
 
-    // 다른 곳의 로그인으로 무효가 된 토큰도 만료되면 그냥 만료(Invalid)다. 다음 로그인 때 지워진다.
+    // 다른 곳의 로그인으로 무효가 된 토큰은 확인해도 만료가 미뤄지지 않고, 만료되면 그냥 만료(Invalid)다.
     [Fact]
-    public async Task LoggedInElsewhereToken_OnceExpired_IsInvalid()
+    public async Task LoggedInElsewhereToken_IsNotExtended_AndOnceExpiredIsInvalid()
     {
         GuestSignUp signUp = await _accounts.CreateGuestAsync("무효만료");
         await _accounts.LogInGuestAsync(signUp.GuestKey);
+        DateTime expiresAt = await ExpiresAtAsync(signUp.Login.AccessToken);
 
-        _time.Advance(_options.AccessTokenLifetime);
+        _time.Advance(_options.AccessTokenIdleTimeout * 3 / 4);
+        Assert.Equal(AccessTokenCheck.LoggedInElsewhere, await _accounts.CheckAccessTokenAsync(signUp.Login.AccessToken));
+        Assert.Equal(expiresAt, await ExpiresAtAsync(signUp.Login.AccessToken));
 
+        _time.Advance(_options.AccessTokenIdleTimeout / 4);
         Assert.Equal(AccessTokenCheck.Invalid, await _accounts.CheckAccessTokenAsync(signUp.Login.AccessToken));
     }
 
@@ -263,33 +267,104 @@ public class AccountServiceTests
         Assert.Equal(grants.Length - 1, checks.Count(check => check.Status == AccessTokenStatus.LoggedInElsewhere));
     }
 
+    // 쓰지 않은 토큰은 받은 때부터 AccessTokenIdleTimeout 이 지나면 만료된다. 남은 시간이 절반보다 많을 때 확인한 것은 만료를 미루지 않는다.
     [Fact]
-    public async Task AccessToken_StopsWorkingWhenItsLifetimeIsOver()
+    public async Task UnusedAccessToken_ExpiresAfterTheIdleTimeout()
     {
         GuestSignUp signUp = await _accounts.CreateGuestAsync("만료");
         AccessGrant grant = (await _accounts.LogInGuestAsync(signUp.GuestKey))!;
+        DateTime loggedInAt = Now;
+        Assert.Equal(loggedInAt + _options.AccessTokenIdleTimeout, await ExpiresAtAsync(grant.AccessToken));
 
-        _time.Advance(_options.AccessTokenLifetime - TimeSpan.FromSeconds(1));
+        _time.Advance(_options.AccessTokenIdleTimeout / 2 - TimeSpan.FromSeconds(1));
         Assert.Equal(signUp.Account, await AccountOfAsync(grant.AccessToken));
+        Assert.Equal(loggedInAt + _options.AccessTokenIdleTimeout, await ExpiresAtAsync(grant.AccessToken));
 
-        _time.Advance(TimeSpan.FromSeconds(1));
+        _time.Advance(_options.AccessTokenIdleTimeout / 2 + TimeSpan.FromSeconds(1));
         Assert.Null(await AccountOfAsync(grant.AccessToken));
     }
 
+    // 남은 시간이 절반 아래일 때 쓰면 만료가 그때부터 AccessTokenIdleTimeout 뒤로 미뤄진다.
     [Fact]
-    public async Task LogInGuest_RemovesOnlyThisAccountsExpiredTokens()
+    public async Task UsedAccessToken_IsExtendedFromTheTimeItWasUsed()
     {
-        GuestSignUp mine = await _accounts.CreateGuestAsync("내계정");
-        GuestSignUp other = await _accounts.CreateGuestAsync("남의계정");
-        AccessGrant myOld = (await _accounts.LogInGuestAsync(mine.GuestKey))!;
-        _time.Advance(_options.AccessTokenLifetime);
+        GuestSignUp signUp = await _accounts.CreateGuestAsync("연장");
+        DateTime loggedInAt = Now;
 
-        AccessGrant myNew = (await _accounts.LogInGuestAsync(mine.GuestKey))!;
+        _time.Advance(_options.AccessTokenIdleTimeout / 2 + TimeSpan.FromSeconds(1));
+        DateTime usedAt = Now;
+        Assert.Equal(signUp.Account, await AccountOfAsync(signUp.Login.AccessToken));
+        Assert.Equal(usedAt + _options.AccessTokenIdleTimeout, await ExpiresAtAsync(signUp.Login.AccessToken));
 
+        _time.Advance(loggedInAt + _options.AccessTokenIdleTimeout - Now);
+        Assert.Equal(signUp.Account, await AccountOfAsync(signUp.Login.AccessToken));
+    }
+
+    // 계속 써도 로그인한 때부터 AccessTokenMaxLifetime 이 지나면 만료된다(그 너머로는 미루지 않는다).
+    [Fact]
+    public async Task AccessToken_IsNeverExtendedPastTheMaxLifetime()
+    {
+        GuestSignUp signUp = await _accounts.CreateGuestAsync("최대수명");
+        DateTime lastMoment = Now + _options.AccessTokenMaxLifetime;
+        TimeSpan step = _options.AccessTokenIdleTimeout * 3 / 4;
+
+        while (Now + step < lastMoment)
+        {
+            _time.Advance(step);
+            Assert.Equal(signUp.Account, await AccountOfAsync(signUp.Login.AccessToken));
+        }
+
+        Assert.Equal(lastMoment, await ExpiresAtAsync(signUp.Login.AccessToken));
+        _time.Advance(lastMoment - Now);
+        Assert.Null(await AccountOfAsync(signUp.Login.AccessToken));
+    }
+
+    // 정리는 만료된 줄(무효 표시가 있든 없든)만 지운다. 쓸 수 있는 토큰과, 만료 전의 무효 토큰("다른 곳에서 로그인"을 알리는 데 쓴다)은 남긴다.
+    // 같은 DB 를 쓰는 다른 테스트의 만료된 줄도 함께 지우므로 지운 수는 이 테스트가 만든 것보다 많을 수 있다.
+    [Fact]
+    public async Task DeleteExpiredAccessTokens_RemovesOnlyExpiredRows()
+    {
+        GuestSignUp unused = await _accounts.CreateGuestAsync("안씀");
+        GuestSignUp replaced = await _accounts.CreateGuestAsync("바뀜");
+        await _accounts.LogInGuestAsync(replaced.GuestKey);
+        _time.Advance(_options.AccessTokenIdleTimeout / 4);
+        GuestSignUp kicked = await _accounts.CreateGuestAsync("밀려남");
+        AccessGrant current = (await _accounts.LogInGuestAsync(kicked.GuestKey))!;
+        _time.Advance(_options.AccessTokenIdleTimeout * 3 / 4);
+
+        int deleted = await _accounts.DeleteExpiredAccessTokensAsync();
+
+        Assert.True(deleted >= 3, $"지운 수 {deleted}");
+        Assert.Empty(await TokenHashesOfAsync(unused.Account.Id));
+        Assert.Empty(await TokenHashesOfAsync(replaced.Account.Id));
+        Assert.Equal(new[] { Secrets.Hash(kicked.Login.AccessToken), Secrets.Hash(current.AccessToken) }.Order(), (await TokenHashesOfAsync(kicked.Account.Id)).Order());
+        Assert.Equal(AccessTokenCheck.LoggedInElsewhere, await _accounts.CheckAccessTokenAsync(kicked.Login.AccessToken));
+        Assert.Equal(AccessTokenCheck.Valid(kicked.Account), await _accounts.CheckAccessTokenAsync(current.AccessToken));
+    }
+
+    [Fact]
+    public void TokenTimeSettings_ThatCannotWork_AreRejected()
+    {
+        Assert.Throws<ArgumentException>(() => new AccountService(_database.Factory, new UsersOptions { AccessTokenIdleTimeout = TimeSpan.Zero }, _time, TestPasswords.Hasher()));
+        Assert.Throws<ArgumentException>(() => new AccountService(_database.Factory,
+            new UsersOptions { AccessTokenIdleTimeout = TimeSpan.FromDays(2), AccessTokenMaxLifetime = TimeSpan.FromDays(1) }, _time, TestPasswords.Hasher()));
+    }
+
+    private DateTime Now => _time.GetUtcNow().UtcDateTime;
+
+    /// <summary>DB 에 저장된 그 토큰의 만료 시각.</summary>
+    private async Task<DateTime> ExpiresAtAsync(string accessToken)
+    {
         await using UsersDbContext db = _database.Factory.CreateDbContext();
-        Assert.Equal(new[] { Secrets.Hash(myNew.AccessToken) }, await db.AccessTokens.Where(t => t.AccountId == mine.Account.Id).Select(t => t.TokenHash).ToListAsync());
-        Assert.Equal(new[] { Secrets.Hash(other.Login.AccessToken) }, await db.AccessTokens.Where(t => t.AccountId == other.Account.Id).Select(t => t.TokenHash).ToListAsync());
-        Assert.NotEqual(myOld.AccessToken, myNew.AccessToken);
+        string hash = Secrets.Hash(accessToken);
+        return await db.AccessTokens.Where(t => t.TokenHash == hash).Select(t => t.ExpiresAt).SingleAsync();
+    }
+
+    /// <summary>DB 에 남아 있는 그 계정의 토큰 해시.</summary>
+    private async Task<List<string>> TokenHashesOfAsync(long accountId)
+    {
+        await using UsersDbContext db = _database.Factory.CreateDbContext();
+        return await db.AccessTokens.Where(t => t.AccountId == accountId).Select(t => t.TokenHash).ToListAsync();
     }
 
     [Fact]

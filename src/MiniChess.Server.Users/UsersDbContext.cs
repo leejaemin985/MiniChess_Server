@@ -64,6 +64,8 @@ public sealed class UsersDbContext : DbContext
             token.HasKey(t => t.TokenHash);
             token.Property(t => t.TokenHash).HasMaxLength(Secrets.HashLength).IsFixedLength().HasCharSet(Ascii).UseCollation(AsciiExact);
             token.HasOne(t => t.Account).WithMany().HasForeignKey(t => t.AccountId).OnDelete(DeleteBehavior.Cascade);
+            // 만료된 줄을 주기적으로 지울 때 표 전체를 훑지 않게 한다(AccountService.DeleteExpiredAccessTokensAsync).
+            token.HasIndex(t => t.ExpiresAt);
         });
 
         foreach (var entity in model.Model.GetEntityTypes())
